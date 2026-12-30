@@ -1,0 +1,264 @@
+/// W3C WebAuthn Level 2 / Level 3 & FIDO2 `AuthenticatorData`, `AttestedCredentialData`,
+/// embedded `COSE_Key` extraction, RP ID hash check, and Ed25519 assertion verification.
+namespace cose
+
+/// Bit 0 (`0x01`): User Present (UP).
+pub const WEBAUTHN_FLAG_UP: u8 = 0x01u8
+/// Bit 2 (`0x04`): User Verified (UV).
+pub const WEBAUTHN_FLAG_UV: u8 = 0x04u8
+/// Bit 3 (`0x08`): Backup Eligibility (BE, WebAuthn Level 3).
+pub const WEBAUTHN_FLAG_BE: u8 = 0x08u8
+/// Bit 4 (`0x10`): Backup State (BS, WebAuthn Level 3).
+pub const WEBAUTHN_FLAG_BS: u8 = 0x10u8
+/// Bit 6 (`0x40`): Attested Credential Data included (AT).
+pub const WEBAUTHN_FLAG_AT: u8 = 0x40u8
+/// Bit 7 (`0x80`): Extension Data included (ED).
+pub const WEBAUTHN_FLAG_ED: u8 = 0x80u8
+
+/// Minimum byte length of a WebAuthn `AuthenticatorData` structure (`32 + 1 + 4 = 37`).
+pub const WEBAUTHN_MIN_AUTH_DATA_LEN: u64 = 37u64
+
+/// Decoded WebAuthn `AuthenticatorData` flags byte (W3C WebAuthn §6.1).
+@derive(Copy, Eq, Show)
+pub struct AuthenticatorFlags {
+    /// Raw flags byte from offset `32` of `AuthenticatorData`.
+    pub raw: u8,
+}
+
+/// Named boolean flags specification for constructing [[AuthenticatorFlags]].
+@derive(Copy, Eq, Show)
+pub struct AuthenticatorFlagsSpec {
+    /// Bit 0 (`0x01`): User Present (UP).
+    pub user_present: bool = false,
+    /// Bit 2 (`0x04`): User Verified (UV).
+    pub user_verified: bool = false,
+    /// Bit 3 (`0x08`): Backup Eligibility (BE, WebAuthn Level 3).
+    pub backup_eligible: bool = false,
+    /// Bit 4 (`0x10`): Backup State (BS, WebAuthn Level 3).
+    pub backup_state: bool = false,
+    /// Bit 6 (`0x40`): Attested Credential Data included (AT).
+    pub attested_credential_data: bool = false,
+    /// Bit 7 (`0x80`): Extension Data included (ED).
+    pub extension_data: bool = false,
+}
+
+/// Construct [[AuthenticatorFlags]] from a named [[AuthenticatorFlagsSpec]].
+pub fn AuthenticatorFlags.from_spec(spec: AuthenticatorFlagsSpec) -> AuthenticatorFlags {
+    let raw: u8 = 0u8
+    if spec.user_present { raw = raw | WEBAUTHN_FLAG_UP }
+    if spec.user_verified { raw = raw | WEBAUTHN_FLAG_UV }
+    if spec.backup_eligible { raw = raw | WEBAUTHN_FLAG_BE }
+    if spec.backup_state { raw = raw | WEBAUTHN_FLAG_BS }
+    if spec.attested_credential_data { raw = raw | WEBAUTHN_FLAG_AT }
+    if spec.extension_data { raw = raw | WEBAUTHN_FLAG_ED }
+    AuthenticatorFlags { raw }
+}
+
+/// True when the UP (User Present, bit 0) flag is set.
+@inline
+pub fn AuthenticatorFlags.user_present(f: AuthenticatorFlags) -> bool {
+    (f.raw & WEBAUTHN_FLAG_UP) != 0u8
+}
+
+/// True when the UV (User Verified, bit 2) flag is set.
+@inline
+pub fn AuthenticatorFlags.user_verified(f: AuthenticatorFlags) -> bool {
+    (f.raw & WEBAUTHN_FLAG_UV) != 0u8
+}
+
+/// True when the BE (Backup Eligibility, bit 3) flag is set.
+@inline
+pub fn AuthenticatorFlags.backup_eligible(f: AuthenticatorFlags) -> bool {
+    (f.raw & WEBAUTHN_FLAG_BE) != 0u8
+}
+
+/// True when the BS (Backup State, bit 4) flag is set.
+@inline
+pub fn AuthenticatorFlags.backup_state(f: AuthenticatorFlags) -> bool {
+    (f.raw & WEBAUTHN_FLAG_BS) != 0u8
+}
+
+/// True when the AT (Attested Credential Data included, bit 6) flag is set.
+@inline
+pub fn AuthenticatorFlags.attested_credential_data(f: AuthenticatorFlags) -> bool {
+    (f.raw & WEBAUTHN_FLAG_AT) != 0u8
+}
+
+/// True when the ED (Extension Data included, bit 7) flag is set.
+@inline
+pub fn AuthenticatorFlags.extension_data(f: AuthenticatorFlags) -> bool {
+    (f.raw & WEBAUTHN_FLAG_ED) != 0u8
+}
+
+/// W3C WebAuthn §6.5.1 `AttestedCredentialData`.
+@derive(Eq)
+pub struct AttestedCredentialData {
+    /// 16-byte Authenticator Attestation GUID (AAGUID).
+    pub aaguid: [u8; 16],
+    /// Raw credential identifier (`0..=65535` bytes; WebAuthn caps at 1023 bytes).
+    pub credential_id: Vec<u8>,
+    /// Credential public key encoded as a RFC 9052 [[CoseKey]].
+    pub credential_public_key: CoseKey,
+    /// Exact original CBOR bytes of `credential_public_key` when parsed from wire bytes.
+    pub credential_public_key_cbor: Vec<u8> = [],
+}
+
+/// W3C WebAuthn §6.1 `AuthenticatorData`.
+///
+/// Layout: `rpIdHash (32B) || flags (1B) || signCount (4B BE) [|| attestedCredentialData] [|| extensions]`.
+@derive(Eq)
+pub struct AuthenticatorData {
+    /// SHA-256 digest of the Relying Party ID (`rpId`).
+    pub rp_id_hash: [u8; 32],
+    /// Decoded authenticator flags (UP, UV, BE, BS, AT, ED).
+    pub flags: AuthenticatorFlags,
+    /// Big-endian 32-bit signature counter.
+    pub sign_count: u32,
+    /// Present iff `flags.attested_credential_data()` (`AT`) is set.
+    pub attested_credential_data: Option<AttestedCredentialData> = .None,
+    /// Present iff `flags.extension_data()` (`ED`) is set; MUST be a CBOR map.
+    pub extensions: Option<cbor.Value> = .None,
+}
+
+/// Parse a binary W3C WebAuthn `AuthenticatorData` buffer (RFC 9052 `COSE_Key` + optional CBOR extensions).
+pub fn AuthenticatorData.parse(data: [u8]) -> AuthenticatorData fails { CoseError } {
+    if data.len() < WEBAUTHN_MIN_AUTH_DATA_LEN {
+        fail CoseError.InvalidAuthenticatorData
+    }
+    let rp_id_hash: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut rp_id_hash, data[0..32])
+    let flags: AuthenticatorFlags = AuthenticatorFlags { raw: data[32] }
+    let sign_count: u32 = std.bytes.load_u32_be(data, 33u64)
+    let pos: u64 = WEBAUTHN_MIN_AUTH_DATA_LEN
+
+    let attested: Option<AttestedCredentialData> = .None
+    if flags.attested_credential_data() {
+        // Need at least 16B AAGUID + 2B credentialIdLength
+        if data.len() - pos < 18u64 {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        let aaguid: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut aaguid, data[pos..pos + 16u64])
+        pos += 16u64
+        let cred_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if data.len() - pos < cred_len {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        let credential_id: Vec<u8> = copy_slice_to_vec(data[pos..pos + cred_len])
+        pos += cred_len
+
+        // Remaining bytes start with a CBOR-encoded COSE_Key (possibly followed by CBOR extensions if ED=1)
+        if pos >= data.len() {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        let key_slice: [u8] = data[pos..data.len()]
+        let seq_opts: cbor.Options = cbor.Options { allow_trailing: true, reject_duplicate_keys: true }
+        let key_doc: cbor.Doc = cbor.Doc.parse_with(key_slice, seq_opts) catch { _ => fail CoseError.InvalidAuthenticatorData }
+        let key_consumed: u64 = key_doc.consumed_bytes()
+        if key_consumed == 0u64 || key_consumed > key_slice.len() {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        let key_val: cbor.Value = key_doc.to_value(key_doc.root(), key_slice)
+        let credential_public_key: CoseKey = CoseKey.from_cbor_value(key_val) catch { _ => fail CoseError.InvalidAuthenticatorData }
+        let credential_public_key_cbor: Vec<u8> = copy_slice_to_vec(key_slice[0..key_consumed])
+        pos += key_consumed
+        attested = .Some(AttestedCredentialData {
+            aaguid,
+            credential_id,
+            credential_public_key,
+            credential_public_key_cbor,
+        })
+    }
+
+    let extensions: Option<cbor.Value> = .None
+    if flags.extension_data() {
+        if pos >= data.len() {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        let ext_slice: [u8] = data[pos..data.len()]
+        let ext_opts: cbor.Options = cbor.Options { allow_trailing: false, reject_duplicate_keys: true }
+        let ext_val: cbor.Value = cbor.decode_with(ext_slice, ext_opts) catch { _ => fail CoseError.InvalidAuthenticatorData }
+        if !(ext_val is .Map { .. }) {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        extensions = .Some(move ext_val)
+        pos = data.len()
+    }
+
+    if pos != data.len() {
+        fail CoseError.InvalidAuthenticatorData
+    }
+
+    AuthenticatorData {
+        rp_id_hash,
+        flags,
+        sign_count,
+        attested_credential_data: move attested,
+        extensions,
+    }
+}
+
+/// Serialize `auth` back into its binary W3C WebAuthn `AuthenticatorData` wire format.
+pub fn AuthenticatorData.encode(auth: AuthenticatorData) -> Vec<u8> fails { CoseError } {
+    if auth.flags.attested_credential_data() != (auth.attested_credential_data is .Some(_)) {
+        fail CoseError.InvalidAuthenticatorData
+    }
+    if auth.flags.extension_data() != (auth.extensions is .Some(_)) {
+        fail CoseError.InvalidAuthenticatorData
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_bytes(auth.rp_id_hash[0..32])
+    out.push_byte(auth.flags.raw)
+    out.push_u32_be(auth.sign_count)
+
+    if auth.attested_credential_data is .Some(acd) {
+        if acd.credential_id.len() > 65535u64 {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        out.push_bytes(acd.aaguid[0..16])
+        out.push_u16_be(acd.credential_id.len().to_u16())
+        out.push_bytes(acd.credential_id.view_of())
+        if !acd.credential_public_key_cbor.is_empty() {
+            out.push_bytes(acd.credential_public_key_cbor.view_of())
+        } else {
+            let key_bytes: Vec<u8> = acd.credential_public_key.encode_deterministic()?
+            out.push_bytes(key_bytes.view_of())
+        }
+    }
+
+    if auth.extensions is .Some(ext) {
+        if !(ext is .Map { .. }) {
+            fail CoseError.InvalidAuthenticatorData
+        }
+        let ext_bytes: Vec<u8> = cbor.encode_deterministic(ext) catch { e => fail from_cbor_err(e) }
+        out.push_bytes(ext_bytes.view_of())
+    }
+
+    out.into_vec()
+}
+
+/// Constant-time verification that `auth.rp_id_hash == SHA-256(rp_id)` (W3C WebAuthn §7.1 / §7.2).
+pub fn AuthenticatorData.verify_rp_id(auth: AuthenticatorData, rp_id: str) -> bool {
+    let rp_bytes: [u8] = rp_id
+    let expected: [u8; 32] = std.crypto.sha256(rp_bytes)
+    std.crypto.ct_eq_fixed(auth.rp_id_hash[0..32], expected[0..32])
+}
+
+/// Verify a WebAuthn FIDO2 Ed25519 assertion signature over `auth_data_bytes || SHA-256(client_data_json)`
+/// using the credential's `OKP` Ed25519 [[CoseKey]] (W3C WebAuthn §7.2 step 16).
+pub fn verify_webauthn_assertion_ed25519(
+    auth_data_bytes: [u8],
+    client_data_json: [u8],
+    signature: [u8],
+    public_key: CoseKey,
+) fails { CoseError } {
+    let pk: [u8; 32] = public_key.ed25519_public_key()?
+    let client_hash: [u8; 32] = std.crypto.sha256(client_data_json)
+    let signed_data: Vec<u8> = Vec.with_capacity<u8>(auth_data_bytes.len() + 32u64)
+    signed_data.push_bytes(auth_data_bytes)
+    signed_data.push_bytes(client_hash[0..32])
+    if std.crypto.ed25519_verify_bytes(pk, signed_data.view_of(), signature) != .Valid {
+        fail CoseError.SignatureVerificationFailed
+    }
+}

@@ -1,0 +1,11 @@
+/// Pure Blood RFC 9052 / RFC 9053 COSE (CBOR Object Signing and Encryption),
+/// RFC 9679 COSE Key Thumbprints, and W3C WebAuthn / FIDO2 AuthenticatorData helpers.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero OS/network/disk I/O,
+/// compatible with native LLVM, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "cose"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "cbor", source: .Blood }]
+}

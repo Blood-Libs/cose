@@ -1,0 +1,100 @@
+/// Error types for RFC 9052 / RFC 9053 COSE, RFC 9679 Key Thumbprints,
+/// and WebAuthn AuthenticatorData parsing and verification.
+namespace cose
+
+/// Unified zero-allocation error type for all `cose` encoding, decoding,
+/// validation, and cryptographic verification operations.
+@derive(Copy, Eq, Show)
+pub enum CoseError {
+    /// Underlying CBOR decoding, UTF-8, or resource-limit failure.
+    CborDecode,
+    /// Underlying CBOR encoding failure (for example, an invalid simple value).
+    CborEncode,
+    /// Trailing unconsumed bytes remained after decoding a complete COSE structure.
+    ExtraneousData,
+    /// A tagged COSE structure carried a different CBOR tag than expected.
+    UnexpectedTag { pub expected: u64, pub found: u64 },
+    /// A tagged COSE structure was expected, but the input was untagged.
+    MissingTag { pub expected: u64 },
+    /// Unexpected CBOR major type or container arity.
+    UnexpectedType,
+    /// Duplicate map key encountered inside a COSE header or key map.
+    DuplicateMapKey,
+    /// A header parameter label appeared in both the protected and unprotected buckets (RFC 9052 §3).
+    DuplicateHeaderParameter,
+    /// Header field violated RFC 9052 constraints (empty `kid`/`iv`/`partial_iv`, both `iv` and `partial_iv`, empty `crit`, invalid `content_type`, or `crit` in unprotected bucket).
+    InvalidHeader,
+    /// A critical header parameter listed in `crit` is either missing from the protected bucket or not in the caller's understood set (RFC 9052 §3.1).
+    UnsupportedCriticalHeader,
+    /// Integer value is not a registered IANA identifier (and not in an allowed private range).
+    UnregisteredValue,
+    /// CBOR integer value is outside the signed 64-bit integer range (`i64`).
+    OutOfRangeInteger,
+    /// A `COSE_Key` map omitted the mandatory `kty` (label 1) parameter.
+    MissingKty,
+    /// A `COSE_Key` is missing required key material, uses the wrong key type/curve, or has invalid coordinate/key byte lengths.
+    InvalidKey,
+    /// The algorithm is not supported by the requested built-in cryptographic routine.
+    UnsupportedAlgorithm,
+    /// An embedded payload was absent when required, or present when detached-payload mode was requested.
+    MissingPayload,
+    /// Ciphertext was `null` when decryption was requested.
+    MissingCiphertext,
+    /// Signature index was out of range for `CoseSign.signatures`.
+    InvalidSignatureIndex,
+    /// `EncryptionContext` is not valid for the target structure (for example, non-recipient context on `CoseRecipient`).
+    InvalidContext,
+    /// Cryptographic signature verification failed.
+    SignatureVerificationFailed,
+    /// Constant-time MAC verification failed.
+    MacVerificationFailed,
+    /// AEAD decryption or authentication tag verification failed.
+    DecryptionFailed,
+    /// Nonce / IV byte length did not match the algorithm requirement.
+    InvalidNonceLength { pub expected: u64, pub found: u64 },
+    /// Malformed W3C WebAuthn `AuthenticatorData` structure.
+    InvalidAuthenticatorData,
+    /// Key cannot produce an RFC 9679 COSE Key Thumbprint (missing required fields or unsupported `kty`).
+    ThumbprintError,
+}
+
+/// Format a [[CoseError]] as a human-readable diagnostic message.
+pub fn CoseError.format(e: CoseError) -> str {
+    match e {
+        .CborDecode => "CBOR decode failed",
+        .CborEncode => "CBOR encode failed",
+        .ExtraneousData => "extraneous trailing bytes after COSE CBOR item",
+        .UnexpectedTag { expected, found } => "unexpected CBOR tag: expected ${expected}, found ${found}",
+        .MissingTag { expected } => "missing required CBOR tag ${expected}",
+        .UnexpectedType => "unexpected CBOR item type or container arity",
+        .DuplicateMapKey => "duplicate map key in COSE structure",
+        .DuplicateHeaderParameter => "header parameter duplicated between protected and unprotected buckets",
+        .InvalidHeader => "invalid COSE header parameter value or combination",
+        .UnsupportedCriticalHeader => "unsupported or missing critical header parameter",
+        .UnregisteredValue => "unregistered IANA COSE identifier",
+        .OutOfRangeInteger => "CBOR integer outside signed 64-bit range",
+        .MissingKty => "COSE_Key missing mandatory kty (label 1) parameter",
+        .InvalidKey => "invalid COSE_Key type, curve, or key material",
+        .UnsupportedAlgorithm => "algorithm not supported by built-in COSE cryptographic routine",
+        .MissingPayload => "COSE payload missing or incompatible with detached mode",
+        .MissingCiphertext => "COSE ciphertext is null",
+        .InvalidSignatureIndex => "COSE_Sign signature index out of bounds",
+        .InvalidContext => "invalid COSE encryption context for recipient structure",
+        .SignatureVerificationFailed => "COSE signature verification failed",
+        .MacVerificationFailed => "COSE MAC tag verification failed",
+        .DecryptionFailed => "COSE AEAD decryption or tag verification failed",
+        .InvalidNonceLength { expected, found } => "invalid COSE nonce/IV length: expected ${expected} bytes, found ${found}",
+        .InvalidAuthenticatorData => "malformed WebAuthn AuthenticatorData",
+        .ThumbprintError => "cannot compute RFC 9679 COSE Key Thumbprint for this key",
+    }
+}
+
+/// Map a `cbor.Error` into the corresponding [[CoseError]].
+priv fn from_cbor_err(e: cbor.Error) -> CoseError {
+    match e.fault {
+        .TrailingBytes => .ExtraneousData,
+        .DuplicateMapKey => .DuplicateMapKey,
+        .IntegerOverflow => .OutOfRangeInteger,
+        _ => .CborDecode,
+    }
+}

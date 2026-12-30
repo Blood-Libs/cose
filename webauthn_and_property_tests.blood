@@ -1,0 +1,365 @@
+/// Tests for W3C WebAuthn / FIDO2 `AuthenticatorData` (with embedded `COSE_Key` & CBOR extensions)
+/// and seeded `std.Tape` property / fuzz tests verifying round-trips and trap-free parsing.
+namespace cose
+
+test "WebAuthn AuthenticatorData: minimal 37-byte assertion, flags, and RP ID check" {
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str("example.com").view_of())
+    assert vec_to_hex(rp_hash[0..32]) == "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947"
+
+    let flags: AuthenticatorFlags = AuthenticatorFlags.from_spec(
+        user_present: true,
+        user_verified: true,
+        backup_eligible: true,
+        backup_state: true,
+    )
+    assert flags.raw == 0x1du8
+    assert flags.user_present()
+    assert flags.user_verified()
+    assert flags.backup_eligible()
+    assert flags.backup_state()
+    assert !flags.attested_credential_data()
+    assert !flags.extension_data()
+
+    let auth: AuthenticatorData = AuthenticatorData {
+        rp_id_hash: rp_hash,
+        flags,
+        sign_count: 0x01020304u32,
+    }
+    let wire: Vec<u8> = auth.encode()?
+    assert wire.len() == 37u64
+    let parsed: AuthenticatorData = AuthenticatorData.parse(wire.view_of())?
+    assert parsed == auth
+    assert parsed.sign_count == 0x01020304u32
+    assert parsed.verify_rp_id("example.com")
+    assert !parsed.verify_rp_id("evil.example")
+}
+
+test "WebAuthn AuthenticatorData: full registration with EC2 P-256 COSE_Key and CBOR extensions" {
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str("webauthn.io").view_of())
+    let aaguid: [u8; 16] = [
+        0xf8u8, 0xa0u8, 0x11u8, 0xf3u8, 0x8cu8, 0x0au8, 0x4du8, 0x15u8,
+        0x80u8, 0x06u8, 0x17u8, 0x11u8, 0x1fu8, 0x9eu8, 0xdcu8, 0x7du8,
+    ]
+    let cred_id: Vec<u8> = hex_to_vec("0102030405060708090a0b0c0d0e0f10")?
+    let ec2_key: CoseKey = CoseKey.new_ec2_public(
+        .P256,
+        hex_to_vec("65eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d")?,
+        hex_to_vec("1e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c")?,
+    ).with_alg(.ES256)
+
+    let ext_entries: Vec<cbor.MapEntry> = [
+        cbor.MapEntry {
+            key: cbor.Value.Text { v: "credProtect" },
+            value: cbor.Value.Unsigned { v: 2u64 },
+        },
+        cbor.MapEntry {
+            key: cbor.Value.Text { v: "hmac-secret" },
+            value: cbor.Value.Bool { v: true },
+        },
+    ]
+    let ext_map: cbor.Value = cbor.Value.Map { entries: move ext_entries }
+
+    let flags: AuthenticatorFlags = AuthenticatorFlags.from_spec(
+        user_present: true,
+        user_verified: true,
+        attested_credential_data: true,
+        extension_data: true,
+    )
+    let auth: AuthenticatorData = AuthenticatorData {
+        rp_id_hash: rp_hash,
+        flags,
+        sign_count: 42u32,
+        attested_credential_data: .Some(AttestedCredentialData {
+            aaguid,
+            credential_id: cred_id.clone(),
+            credential_public_key: ec2_key.clone(),
+        }),
+        extensions: .Some(ext_map.clone()),
+    }
+
+    let wire: Vec<u8> = auth.encode()?
+    let parsed: AuthenticatorData = AuthenticatorData.parse(wire.view_of())?
+    assert parsed.verify_rp_id("webauthn.io")
+    assert parsed.flags.attested_credential_data()
+    assert parsed.flags.extension_data()
+    assert parsed.sign_count == 42u32
+    let .Some(acd) = parsed.attested_credential_data else { assert false; return }
+    assert std.bytes.eq(acd.aaguid[0..16], aaguid[0..16])
+    assert std.bytes.eq(acd.credential_id.view_of(), cred_id.view_of())
+    assert acd.credential_public_key == ec2_key
+    // Verify RFC 9679 thumbprint directly on the extracted WebAuthn COSE_Key!
+    assert vec_to_hex(acd.credential_public_key.thumbprint_sha256()?[0..32]) ==
+        "496bd8afadf307e5b08c64b0421bf9dc01528a344a43bda88fadd1669da253ec"
+    let .Some(ext) = parsed.extensions else { assert false; return }
+    assert ext.get_text("credProtect") == .Some(cbor.Value.Unsigned { v: 2u64 })
+    assert ext.get_text("hmac-secret") == .Some(cbor.Value.Bool { v: true })
+
+    // Re-encoding parsed AuthenticatorData is byte-identical
+    assert std.bytes.eq(parsed.encode()?.view_of(), wire.view_of())
+}
+
+test "WebAuthn end-to-end FIDO2 Ed25519 registration and assertion signature verification" {
+    let seed: [u8; 32] = slice_to_array32(
+        hex_to_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?.view_of(),
+    )?
+    let ed_pub: CoseKey = CoseKey.new_ed25519_public(std.crypto.ed25519_public(seed))
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str("passkey.example").view_of())
+
+    // 1. Registration AuthenticatorData embedding the Ed25519 COSE_Key
+    let reg_auth: AuthenticatorData = AuthenticatorData {
+        rp_id_hash: rp_hash,
+        flags: AuthenticatorFlags.from_spec(user_present: true, attested_credential_data: true),
+        sign_count: 1u32,
+        attested_credential_data: .Some(AttestedCredentialData {
+            aaguid: [0u8; 16],
+            credential_id: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+            credential_public_key: ed_pub,
+        }),
+    }
+    let reg_wire: Vec<u8> = reg_auth.encode()?
+    let reg_parsed: AuthenticatorData = AuthenticatorData.parse(reg_wire.view_of())?
+    let .Some(acd) = reg_parsed.attested_credential_data else { assert false; return }
+    let stored_pub: CoseKey = acd.credential_public_key
+
+    // 2. Authentication assertion: authData || SHA-256(clientDataJSON)
+    let assertion_auth: AuthenticatorData = AuthenticatorData {
+        rp_id_hash: rp_hash,
+        flags: AuthenticatorFlags.from_spec(user_present: true, user_verified: true),
+        sign_count: 2u32,
+    }
+    let assertion_wire: Vec<u8> = assertion_auth.encode()?
+    let client_json: Vec<u8> = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"abc\",\"origin\":\"https://passkey.example\"}")
+    let client_hash: [u8; 32] = std.crypto.sha256(client_json.view_of())
+    let to_sign: Vec<u8> = Vec.with_capacity<u8>(assertion_wire.len() + 32u64)
+    to_sign.push_bytes(assertion_wire.view_of())
+    to_sign.push_bytes(client_hash[0..32])
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, to_sign.view_of())
+
+    verify_webauthn_assertion_ed25519(assertion_wire.view_of(), client_json.view_of(), sig[0..64], stored_pub)?
+
+    // Tampered clientDataJSON rejected
+    let bad_client: Vec<u8> = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"xyz\",\"origin\":\"https://evil.example\"}")
+    let verify_res: Result<(), CoseError> = try verify_webauthn_assertion_ed25519(
+        assertion_wire.view_of(),
+        bad_client.view_of(),
+        sig[0..64],
+        stored_pub,
+    )
+    assert verify_res.err() == .Some(.SignatureVerificationFailed)
+}
+
+test "WebAuthn malformed AuthenticatorData rejected" {
+    // Too short (< 37 bytes)
+    let r_short: Result<AuthenticatorData, CoseError> = try AuthenticatorData.parse([0u8; 36])
+    assert r_short.err() == .Some(.InvalidAuthenticatorData)
+
+    // AT flag set but no attested credential data
+    let at_trunc: [u8; 37] = [0u8; 37]
+    at_trunc[32] = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_AT
+    let r_at: Result<AuthenticatorData, CoseError> = try AuthenticatorData.parse(at_trunc[0..37])
+    assert r_at.err() == .Some(.InvalidAuthenticatorData)
+
+    // ED flag set but extensions CBOR is an array (0x80) instead of a map
+    let ed_bad: [u8; 38] = [0u8; 38]
+    ed_bad[32] = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_ED
+    ed_bad[37] = 0x80u8
+    let r_ed: Result<AuthenticatorData, CoseError> = try AuthenticatorData.parse(ed_bad[0..38])
+    assert r_ed.err() == .Some(.InvalidAuthenticatorData)
+
+    // ED flag clear but trailing byte present
+    let trail: [u8; 38] = [0u8; 38]
+    trail[32] = WEBAUTHN_FLAG_UP
+    trail[37] = 0x00u8
+    let r_trail: Result<AuthenticatorData, CoseError> = try AuthenticatorData.parse(trail[0..38])
+    assert r_trail.err() == .Some(.InvalidAuthenticatorData)
+}
+
+// ---------------------------------------------------------------------------
+// Seeded Property & Fuzz Tests (`(seed: u64, mut t: std.Tape)`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_array32(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = t.pick(256u64).to_u8()
+    }
+    out
+}
+
+test "property: COSE_Sign1 Ed25519 sign/encode/decode/verify round-trip and tamper rejection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let seed_key: [u8; 32] = draw_array32(mut t)
+    let pub_key: [u8; 32] = std.crypto.ed25519_public(seed_key)
+    let payload: Vec<u8> = draw_bytes(mut t, 64u64)
+    let aad: Vec<u8> = draw_bytes(mut t, 32u64)
+    let kid_len: u64 = t.pick(8u64) + 1u64
+    let kid: Vec<u8> = Vec.with_capacity<u8>(kid_len)
+    for _ in 0u64..kid_len { kid.push(t.pick(256u64).to_u8()) }
+    let use_tagged: bool = t.pick(2u64) == 1u64
+
+    let signed: CoseSign1 = CoseSign1.sign_ed25519(
+        Header.new().with_alg(.EdDSA),
+        Header.new().with_key_id(move kid),
+        .Some(payload.clone()),
+        aad.view_of(),
+        seed_key,
+    )?
+    let wire: Vec<u8> = if use_tagged { signed.encode_tagged()? } else { signed.encode_untagged()? }
+    let dec: CoseSign1 = if use_tagged {
+        CoseSign1.decode_tagged(wire.view_of())?
+    } else {
+        CoseSign1.decode_untagged(wire.view_of())?
+    }
+    dec.verify_ed25519(aad.view_of(), pub_key)?
+
+    // Flipping one signature bit must fail verification
+    let bad: CoseSign1 = dec.clone()
+    let flip_idx: u64 = t.pick(64u64)
+    bad.signature[flip_idx] = bad.signature[flip_idx] ^ 0x01u8
+    let res: Result<(), CoseError> = try bad.verify_ed25519(aad.view_of(), pub_key)
+    assert res.err() == .Some(.SignatureVerificationFailed)
+}
+
+test "property: COSE_Mac0 HMAC round-trip across all 4 HMAC algorithms" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alg: Algorithm = match t.pick(4u64) {
+        0u64 => .HMAC_256_64,
+        1u64 => .HMAC_256_256,
+        2u64 => .HMAC_384_384,
+        _ => .HMAC_512_512,
+    }
+    let key: Vec<u8> = draw_bytes(mut t, 48u64)
+    let payload: Vec<u8> = draw_bytes(mut t, 64u64)
+    let aad: Vec<u8> = draw_bytes(mut t, 32u64)
+
+    let msg: CoseMac0 = CoseMac0.create_hmac(
+        Header.new().with_alg(alg),
+        Header.new(),
+        payload.clone(),
+        aad.view_of(),
+        alg,
+        key.view_of(),
+    )?
+    let wire: Vec<u8> = msg.encode_tagged()?
+    let dec: CoseMac0 = CoseMac0.decode_tagged(wire.view_of())?
+    dec.verify_hmac(aad.view_of(), key.view_of())?
+
+    // Flipping a tag byte must fail constant-time verification
+    let bad: CoseMac0 = dec.clone()
+    let idx: u64 = t.pick(bad.tag.len())
+    bad.tag[idx] = bad.tag[idx] ^ 0x40u8
+    let res: Result<(), CoseError> = try bad.verify_hmac(aad.view_of(), key.view_of())
+    assert res.err() == .Some(.MacVerificationFailed)
+}
+
+test "property: COSE_Encrypt0 AEAD round-trip across A128GCM, A256GCM, ChaCha20Poly1305" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode: u64 = t.pick(3u64)
+    let alg: Algorithm = match mode {
+        0u64 => .A128GCM,
+        1u64 => .A256GCM,
+        _ => .ChaCha20Poly1305,
+    }
+    let key_len: u64 = if mode == 0u64 { 16u64 } else { 32u64 }
+    let key: Vec<u8> = Vec.with_capacity<u8>(key_len)
+    for _ in 0u64..key_len { key.push(t.pick(256u64).to_u8()) }
+    let iv: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { iv[i] = t.pick(256u64).to_u8() }
+    let pt: Vec<u8> = draw_bytes(mut t, 64u64)
+    let aad: Vec<u8> = draw_bytes(mut t, 32u64)
+
+    let enc: CoseEncrypt0 = CoseEncrypt0.encrypt_aead(
+        Header.new().with_alg(alg),
+        Header.new(),
+        pt.view_of(),
+        aad.view_of(),
+        alg,
+        key.view_of(),
+        iv[0..12],
+    )?
+    let wire: Vec<u8> = enc.encode_tagged()?
+    let dec: CoseEncrypt0 = CoseEncrypt0.decode_tagged(wire.view_of())?
+    let recovered: Vec<u8> = dec.decrypt_aead(aad.view_of(), key.view_of())?
+    assert std.bytes.eq(recovered.view_of(), pt.view_of())
+
+    // Flipping a ciphertext/tag byte must fail decryption
+    let bad: CoseEncrypt0 = dec.clone()
+    if bad.ciphertext is .Some(bs) {
+        let mut_bs: Vec<u8> = bs.clone()
+        let idx: u64 = t.pick(mut_bs.len())
+        mut_bs[idx] = mut_bs[idx] ^ 0x04u8
+        bad.ciphertext = .Some(move mut_bs)
+    }
+    let res: Result<Vec<u8>, CoseError> = try bad.decrypt_aead(aad.view_of(), key.view_of())
+    assert res.err() == .Some(.DecryptionFailed)
+}
+
+test "property: CoseKey round-trip and RFC 9679 thumbprint invariance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let x: [u8; 32] = draw_array32(mut t)
+    let y: [u8; 32] = draw_array32(mut t)
+    let kid_len: u64 = t.pick(12u64) + 1u64
+    let kid: Vec<u8> = Vec.with_capacity<u8>(kid_len)
+    for _ in 0u64..kid_len { kid.push(t.pick(256u64).to_u8()) }
+
+    let base_key: CoseKey = if t.pick(2u64) == 0u64 {
+        CoseKey.new_p256_public(x, y)
+    } else {
+        CoseKey.new_ed25519_public(x)
+    }
+    let decorated: CoseKey = base_key.clone()
+        .with_key_id(move kid)
+        .with_key_op(.Verify)
+        .with_text_param("note", cbor.Value.Unsigned { v: t.pick(1000u64) })
+
+    let wire: Vec<u8> = decorated.encode_deterministic()?
+    let decoded: CoseKey = CoseKey.decode_cbor(wire.view_of())?
+    assert decoded == decorated
+    assert std.bytes.eq(base_key.thumbprint_sha256()?[0..32], decoded.thumbprint_sha256()?[0..32])
+}
+
+test "fuzz: arbitrary bytes never trap in any COSE or WebAuthn decoder" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = draw_bytes(mut t, 128u64)
+    let bs: [u8] = raw.view_of()
+
+    let r0: Result<Header, CoseError> = try Header.decode_cbor(bs)
+    let r1: Result<ProtectedHeader, CoseError> = try ProtectedHeader.from_bytes(bs)
+    let r2: Result<CoseKey, CoseError> = try CoseKey.decode_cbor(bs)
+    let r3: Result<CoseKeySet, CoseError> = try CoseKeySet.decode_cbor(bs)
+    let r4: Result<CoseSignature, CoseError> = try CoseSignature.decode_cbor(bs)
+    let r5: Result<CoseSign1, CoseError> = try CoseSign1.decode_auto(bs)
+    let r6: Result<CoseSign, CoseError> = try CoseSign.decode_auto(bs)
+    let r7: Result<CoseMac0, CoseError> = try CoseMac0.decode_auto(bs)
+    let r8: Result<CoseMac, CoseError> = try CoseMac.decode_auto(bs)
+    let r9: Result<CoseRecipient, CoseError> = try CoseRecipient.decode_cbor(bs)
+    let r10: Result<CoseEncrypt0, CoseError> = try CoseEncrypt0.decode_auto(bs)
+    let r11: Result<CoseEncrypt, CoseError> = try CoseEncrypt.decode_auto(bs)
+    let r12: Result<AuthenticatorData, CoseError> = try AuthenticatorData.parse(bs)
+
+    // Every decoder returned a structured Result without trapping.
+    let total_checked: u64 = 0u64
+    if r0.is_ok() || r0.is_err() { total_checked += 1u64 }
+    if r1.is_ok() || r1.is_err() { total_checked += 1u64 }
+    if r2.is_ok() || r2.is_err() { total_checked += 1u64 }
+    if r3.is_ok() || r3.is_err() { total_checked += 1u64 }
+    if r4.is_ok() || r4.is_err() { total_checked += 1u64 }
+    if r5.is_ok() || r5.is_err() { total_checked += 1u64 }
+    if r6.is_ok() || r6.is_err() { total_checked += 1u64 }
+    if r7.is_ok() || r7.is_err() { total_checked += 1u64 }
+    if r8.is_ok() || r8.is_err() { total_checked += 1u64 }
+    if r9.is_ok() || r9.is_err() { total_checked += 1u64 }
+    if r10.is_ok() || r10.is_err() { total_checked += 1u64 }
+    if r11.is_ok() || r11.is_err() { total_checked += 1u64 }
+    if r12.is_ok() || r12.is_err() { total_checked += 1u64 }
+    assert total_checked == 13u64
+}

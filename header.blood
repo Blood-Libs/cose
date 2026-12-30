@@ -1,0 +1,679 @@
+/// COSE Header Maps (`Header`, `ProtectedHeader`), X.509 certificate chains (`X5Chain`, RFC 9360),
+/// cross-bucket duplicate detection, and critical header validation (RFC 9052 §3).
+namespace cose
+
+// ---------------------------------------------------------------------------
+// HeaderEntry & X5Chain (RFC 9360)
+// ---------------------------------------------------------------------------
+
+/// An additional `(label, value)` entry inside a COSE header map.
+@derive(Eq)
+pub struct HeaderEntry {
+    /// Integer or text header parameter label.
+    pub label: Label,
+    /// Arbitrary CBOR value associated with `label`.
+    pub value: cbor.Value,
+}
+
+/// Ordered X.509 certificate chain (`x5chain`, header parameter 33, RFC 9360).
+///
+/// Encodes as a single `bstr` for one certificate or an array of `>= 2` non-empty `bstr`s.
+@derive(Eq)
+pub struct X5Chain {
+    /// Leaf certificate first, followed by optional intermediate certificates.
+    pub certs: Vec<Vec<u8>>,
+}
+
+/// Build a validated [[X5Chain]] (non-empty list, no empty certificate byte strings).
+pub fn X5Chain.new(move certs: Vec<Vec<u8>>) -> X5Chain fails { CoseError } {
+    if certs.is_empty() {
+        fail CoseError.InvalidHeader
+    }
+    for i in 0u64..certs.len() {
+        if certs[i].is_empty() {
+            fail CoseError.InvalidHeader
+        }
+    }
+    X5Chain { certs }
+}
+
+/// Decode an [[X5Chain]] from a `cbor.Value` (`bstr / [2* bstr]`).
+pub fn X5Chain.from_cbor(v: cbor.Value) -> X5Chain fails { CoseError } {
+    match v {
+        .Bytes { v: cert } => {
+            let list: Vec<Vec<u8>> = []
+            list.push(cert.clone())
+            X5Chain.new(move list)?
+        },
+        .Array { items } => {
+            if items.len() < 2u64 {
+                fail CoseError.InvalidHeader
+            }
+            let list: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len())
+            for i in 0u64..items.len() {
+                let .Bytes { v: cert } = items[i] else { fail CoseError.UnexpectedType }
+                list.push(cert.clone())
+            }
+            X5Chain.new(move list)?
+        },
+        _ => fail CoseError.UnexpectedType,
+    }
+}
+
+/// Convert an [[X5Chain]] into its RFC 9360 `cbor.Value` representation.
+pub fn X5Chain.to_cbor(chain: X5Chain) -> cbor.Value fails { CoseError } {
+    if chain.certs.is_empty() {
+        fail CoseError.InvalidHeader
+    }
+    for i in 0u64..chain.certs.len() {
+        if chain.certs[i].is_empty() {
+            fail CoseError.InvalidHeader
+        }
+    }
+    if chain.certs.len() == 1u64 {
+        return cbor.Value.Bytes { v: chain.certs[0].clone() }
+    }
+    let items: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(chain.certs.len())
+    for i in 0u64..chain.certs.len() {
+        items.push(cbor.Value.Bytes { v: chain.certs[i].clone() })
+    }
+    cbor.Value.Array { items }
+}
+
+// ---------------------------------------------------------------------------
+// Header — Common COSE Header Map (RFC 9052 §3.1)
+// ---------------------------------------------------------------------------
+
+/// COSE header parameter map (used for both protected and unprotected header buckets).
+///
+/// ```cddl
+/// header_map = {
+///     ? 1 => int / tstr,  ; alg
+///     ? 2 => [+ label],   ; crit
+///     ? 3 => tstr / uint, ; content type
+///     ? 4 => bstr,        ; kid
+///     ? 5 => bstr,        ; IV
+///     ? 6 => bstr,        ; Partial IV
+///     ? 7 => COSE_Signature / [+ COSE_Signature], ; counter signature
+///     * label => values
+/// }
+/// ```
+@derive(Eq)
+pub struct Header {
+    /// Numeric cryptographic algorithm identifier (label `1`).
+    pub alg: Option<Algorithm> = .None,
+    /// Optional text-string cryptographic algorithm identifier (label `1`, mutually exclusive with `alg`).
+    pub alg_text: Option<str> = .None,
+    /// Critical headers that MUST be understood by the recipient (label `2`).
+    pub crit: Vec<Label> = [],
+    /// Payload content type (label `3`).
+    pub content_type: Option<ContentType> = .None,
+    /// Key identifier (label `4`, empty means absent).
+    pub key_id: Vec<u8> = [],
+    /// Full initialization vector (label `5`, empty means absent).
+    pub iv: Vec<u8> = [],
+    /// Partial initialization vector (label `6`, empty means absent).
+    pub partial_iv: Vec<u8> = [],
+    /// Additional header `(label, value)` pairs (including label `7` counter signatures, label `33` `x5chain`, etc.).
+    pub rest: Vec<HeaderEntry> = [],
+}
+
+/// Create an empty [[Header]].
+pub fn Header.new() -> Header {
+    Header {}
+}
+
+/// True when no header parameters are populated.
+pub fn Header.is_empty(h: Header) -> bool {
+    h.alg is .None &&
+        h.alg_text is .None &&
+        h.crit.is_empty() &&
+        h.content_type is .None &&
+        h.key_id.is_empty() &&
+        h.iv.is_empty() &&
+        h.partial_iv.is_empty() &&
+        h.rest.is_empty()
+}
+
+/// Builder-style helper: set numeric `alg` (clears `alg_text`).
+pub fn Header.with_alg(move h: Header, alg: Algorithm) -> Header {
+    h.alg = .Some(alg)
+    h.alg_text = .None
+    h
+}
+
+/// Builder-style helper: set text `alg` (clears numeric `alg`).
+pub fn Header.with_alg_text(move h: Header, move alg_name: str) -> Header {
+    h.alg = .None
+    h.alg_text = .Some(move alg_name)
+    h
+}
+
+/// Builder-style helper: append a registered [[HeaderParameter]] to `crit`.
+pub fn Header.with_crit_param(move h: Header, param: HeaderParameter) -> Header {
+    h.crit.push(Label.from_header_param(param))
+    h
+}
+
+/// Builder-style helper: append a [[Label]] to `crit`.
+pub fn Header.with_crit(move h: Header, move label: Label) -> Header {
+    h.crit.push(move label)
+    h
+}
+
+/// Builder-style helper: set `content_type`.
+pub fn Header.with_content_type(move h: Header, move ct: ContentType) -> Header {
+    h.content_type = .Some(move ct)
+    h
+}
+
+/// Builder-style helper: set `key_id` (`kid`).
+pub fn Header.with_key_id(move h: Header, move kid: Vec<u8>) -> Header {
+    h.key_id = move kid
+    h
+}
+
+/// Builder-style helper: set `iv` (clears `partial_iv`).
+pub fn Header.with_iv(move h: Header, move iv: Vec<u8>) -> Header {
+    h.iv = move iv
+    h.partial_iv.clear()
+    h
+}
+
+/// Builder-style helper: set `partial_iv` (clears `iv`).
+pub fn Header.with_partial_iv(move h: Header, move piv: Vec<u8>) -> Header {
+    h.partial_iv = move piv
+    h.iv.clear()
+    h
+}
+
+/// Builder-style helper: append a custom integer-labeled header entry into `rest`.
+pub fn Header.with_int_param(move h: Header, label: i64, move value: cbor.Value) -> Header {
+    h.rest.push(HeaderEntry { label: .Int(label), value })
+    h
+}
+
+/// Builder-style helper: append a custom text-labeled header entry into `rest`.
+pub fn Header.with_text_param(move h: Header, move label: str, move value: cbor.Value) -> Header {
+    h.rest.push(HeaderEntry { label: .Text(move label), value })
+    h
+}
+
+/// Builder-style helper: set the `x5chain` (label 33) header parameter.
+pub fn Header.with_x5chain(move h: Header, chain: X5Chain) -> Header fails { CoseError } {
+    let val: cbor.Value = chain.to_cbor()?
+    let target: Label = .Int(HeaderParameter.X5Chain.to_i64())
+    let kept: Vec<HeaderEntry> = []
+    for entry in move h.rest {
+        if !(entry.label == target) {
+            kept.push(move entry)
+        }
+    }
+    kept.push(HeaderEntry { label: target, value: move val })
+    h.rest = move kept
+    h
+}
+
+/// Extract the `x5chain` (label 33, RFC 9360) parameter if present.
+pub fn Header.x5chain(h: Header) -> Option<X5Chain> fails { CoseError } {
+    let target: Label = .Int(HeaderParameter.X5Chain.to_i64())
+    for i in 0u64..h.rest.len() {
+        if h.rest[i].label == target {
+            return .Some(X5Chain.from_cbor(h.rest[i].value)?)
+        }
+    }
+    .None
+}
+
+/// Decode all V1 counter signatures from label `7` (`COSE_Signature / [+ COSE_Signature]`), if present.
+pub fn Header.counter_signatures(h: Header) -> Vec<CoseSignature> fails { CoseError } {
+    let target: Label = .Int(HeaderParameter.CounterSignature.to_i64())
+    for i in 0u64..h.rest.len() {
+        if h.rest[i].label == target {
+            let .Array { items } = h.rest[i].value else { fail CoseError.UnexpectedType }
+            if items.is_empty() {
+                fail CoseError.InvalidHeader
+            }
+            let out: Vec<CoseSignature> = []
+            match items[0] {
+                .Bytes { .. } => {
+                    out.push(CoseSignature.from_cbor_value(h.rest[i].value)?)
+                },
+                .Array { .. } => {
+                    for j in 0u64..items.len() {
+                        out.push(CoseSignature.from_cbor_value(items[j])?)
+                    }
+                },
+                _ => fail CoseError.UnexpectedType,
+            }
+            return out
+        }
+    }
+    []
+}
+
+/// Builder-style helper: set V1 counter signatures (label `7`) in RFC 9052 wire format
+/// (single `COSE_Signature` for 1 entry, `[+ COSE_Signature]` for multiple entries).
+pub fn Header.with_counter_signatures(move h: Header, sigs: Vec<CoseSignature>) -> Header fails { CoseError } {
+    if sigs.is_empty() {
+        fail CoseError.InvalidHeader
+    }
+    let val: cbor.Value = if sigs.len() == 1u64 {
+        sigs[0].to_cbor_value()?
+    } else {
+        let arr: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(sigs.len())
+        for i in 0u64..sigs.len() {
+            arr.push(sigs[i].to_cbor_value()?)
+        }
+        cbor.Value.Array { items: move arr }
+    }
+    let target: Label = .Int(HeaderParameter.CounterSignature.to_i64())
+    let kept: Vec<HeaderEntry> = []
+    for entry in move h.rest {
+        if !(entry.label == target) {
+            kept.push(move entry)
+        }
+    }
+    kept.push(HeaderEntry { label: target, value: move val })
+    h.rest = move kept
+    h
+}
+
+/// Look up an extra parameter in `rest` by [[Label]].
+pub fn Header.get_rest(h: Header, label: Label) -> Option<cbor.Value> {
+    for i in 0u64..h.rest.len() {
+        if h.rest[i].label == label {
+            return .Some(h.rest[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// True when `label` is present anywhere in `h` (core fields `1..=7` or `rest`).
+pub fn Header.has_label(h: Header, label: Label) -> bool {
+    if label is .Int(id) {
+        if id == 1i64 { return h.alg is .Some(_) || h.alg_text is .Some(_) }
+        if id == 2i64 { return !h.crit.is_empty() }
+        if id == 3i64 { return h.content_type is .Some(_) }
+        if id == 4i64 { return !h.key_id.is_empty() }
+        if id == 5i64 { return !h.iv.is_empty() }
+        if id == 6i64 { return !h.partial_iv.is_empty() }
+    }
+    for i in 0u64..h.rest.len() {
+        if h.rest[i].label == label {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect all present labels in `h`.
+pub fn Header.labels(h: Header) -> Vec<Label> {
+    let out: Vec<Label> = []
+    if h.alg is .Some(_) || h.alg_text is .Some(_) { out.push(.Int(1i64)) }
+    if !h.crit.is_empty() { out.push(.Int(2i64)) }
+    if h.content_type is .Some(_) { out.push(.Int(3i64)) }
+    if !h.key_id.is_empty() { out.push(.Int(4i64)) }
+    if !h.iv.is_empty() { out.push(.Int(5i64)) }
+    if !h.partial_iv.is_empty() { out.push(.Int(6i64)) }
+    for i in 0u64..h.rest.len() {
+        out.push(h.rest[i].label.clone())
+    }
+    out
+}
+
+/// Check if `list` already contains `needle`.
+priv fn label_vec_contains(list: [Label], needle: Label) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode a [[Header]] from a `cbor.Value`.
+pub fn Header.from_cbor_value(v: cbor.Value) -> Header fails { CoseError } {
+    let .Map { entries } = v else { fail CoseError.UnexpectedType }
+    let h: Header = Header.new()
+    let seen: Vec<Label> = Vec.with_capacity<Label>(entries.len())
+    for i in 0u64..entries.len() {
+        let label: Label = Label.from_cbor(entries[i].key)?
+        if label_vec_contains(seen.view_of(), label) {
+            fail CoseError.DuplicateMapKey
+        }
+        seen.push(label.clone())
+        if label is .Int(id) {
+            if id == 1i64 {
+                match entries[i].value {
+                    .Unsigned { .. } | .Negative { .. } => {
+                        let .Some(n) = entries[i].value.as_i64() else { fail CoseError.OutOfRangeInteger }
+                        if n == 0i64 { fail CoseError.UnregisteredValue }
+                        h.alg = .Some(Algorithm.from_i64(n))
+                    },
+                    .Text { v: s } => {
+                        if s.is_empty() { fail CoseError.InvalidHeader }
+                        h.alg_text = .Some(s.clone())
+                    },
+                    _ => fail CoseError.UnexpectedType,
+                }
+            } else if id == 2i64 {
+                let .Array { items } = entries[i].value else { fail CoseError.UnexpectedType }
+                if items.is_empty() {
+                    fail CoseError.InvalidHeader
+                }
+                for j in 0u64..items.len() {
+                    h.crit.push(Label.from_cbor(items[j])?)
+                }
+            } else if id == 3i64 {
+                h.content_type = .Some(ContentType.from_cbor(entries[i].value)?)
+            } else if id == 4i64 {
+                let .Bytes { v: bs } = entries[i].value else { fail CoseError.UnexpectedType }
+                if bs.is_empty() { fail CoseError.InvalidHeader }
+                h.key_id = bs.clone()
+            } else if id == 5i64 {
+                let .Bytes { v: bs } = entries[i].value else { fail CoseError.UnexpectedType }
+                if bs.is_empty() { fail CoseError.InvalidHeader }
+                h.iv = bs.clone()
+            } else if id == 6i64 {
+                let .Bytes { v: bs } = entries[i].value else { fail CoseError.UnexpectedType }
+                if bs.is_empty() { fail CoseError.InvalidHeader }
+                h.partial_iv = bs.clone()
+            } else if id == 7i64 {
+                let .Array { items } = entries[i].value else { fail CoseError.UnexpectedType }
+                if items.is_empty() {
+                    fail CoseError.InvalidHeader
+                }
+                // Validate single COSE_Signature vs [+ COSE_Signature] shape strictly on decode.
+                match items[0] {
+                    .Bytes { .. } => {
+                        let _ = CoseSignature.from_cbor_value(entries[i].value)?
+                    },
+                    .Array { .. } => {
+                        for j in 0u64..items.len() {
+                            let _ = CoseSignature.from_cbor_value(items[j])?
+                        }
+                    },
+                    _ => fail CoseError.UnexpectedType,
+                }
+                h.rest.push(HeaderEntry { label: move label, value: entries[i].value.clone() })
+            } else {
+                h.rest.push(HeaderEntry { label: move label, value: entries[i].value.clone() })
+            }
+        } else {
+            h.rest.push(HeaderEntry { label: move label, value: entries[i].value.clone() })
+        }
+        if !h.iv.is_empty() && !h.partial_iv.is_empty() {
+            fail CoseError.InvalidHeader
+        }
+    }
+    h
+}
+
+/// Convert `h` into a `cbor.Value` map, rejecting duplicate keys and invalid combinations.
+pub fn Header.to_cbor_value(h: Header) -> cbor.Value fails { CoseError } {
+    if h.alg is .Some(_) && h.alg_text is .Some(_) {
+        fail CoseError.DuplicateMapKey
+    }
+    if !h.iv.is_empty() && !h.partial_iv.is_empty() {
+        fail CoseError.InvalidHeader
+    }
+    let entries: Vec<cbor.MapEntry> = []
+    let seen: Vec<Label> = []
+    if h.alg is .Some(a) {
+        let id: i64 = a.to_i64()
+        if id == 0i64 { fail CoseError.UnregisteredValue }
+        seen.push(.Int(1i64))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 1u64 },
+            value: cbor.Value.from_i64(id),
+        })
+    } else if h.alg_text is .Some(s) {
+        if s.is_empty() { fail CoseError.InvalidHeader }
+        seen.push(.Int(1i64))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 1u64 },
+            value: cbor.Value.Text { v: s.clone() },
+        })
+    }
+    if !h.crit.is_empty() {
+        seen.push(.Int(2i64))
+        let crit_items: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(h.crit.len())
+        for i in 0u64..h.crit.len() {
+            crit_items.push(h.crit[i].to_cbor())
+        }
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 2u64 },
+            value: cbor.Value.Array { items: move crit_items },
+        })
+    }
+    if h.content_type is .Some(ct) {
+        seen.push(.Int(3i64))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 3u64 },
+            value: ct.to_cbor()?,
+        })
+    }
+    if !h.key_id.is_empty() {
+        seen.push(.Int(4i64))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 4u64 },
+            value: cbor.Value.Bytes { v: h.key_id.clone() },
+        })
+    }
+    if !h.iv.is_empty() {
+        seen.push(.Int(5i64))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 5u64 },
+            value: cbor.Value.Bytes { v: h.iv.clone() },
+        })
+    }
+    if !h.partial_iv.is_empty() {
+        seen.push(.Int(6i64))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 6u64 },
+            value: cbor.Value.Bytes { v: h.partial_iv.clone() },
+        })
+    }
+    for i in 0u64..h.rest.len() {
+        let lbl: Label = h.rest[i].label.clone()
+        if lbl is .Int(id) && id >= 1i64 && id <= 6i64 {
+            fail CoseError.DuplicateMapKey
+        }
+        if label_vec_contains(seen.view_of(), lbl) {
+            fail CoseError.DuplicateMapKey
+        }
+        seen.push(lbl.clone())
+        entries.push(cbor.MapEntry {
+            key: lbl.to_cbor(),
+            value: h.rest[i].value.clone(),
+        })
+    }
+    // Sort map keys in RFC 8949 §4.2.1 deterministic bytewise order so embedded headers
+    // inside COSE envelopes always serialize canonically.
+    entries.sort_by { a, b =>
+        let ka: Vec<u8> = encode_cbor_label_key(a.key)
+        let kb: Vec<u8> = encode_cbor_label_key(b.key)
+        cmp_bytes_lex(ka.view_of(), kb.view_of())
+    }
+    cbor.Value.Map { entries }
+}
+
+/// Encode a `cbor.Value` known to be a COSE map key (`uint` / `nint` / `tstr`) in minimal CBOR.
+priv fn encode_cbor_label_key(v: cbor.Value) -> Vec<u8> {
+    let enc: cbor.Encoder = cbor.Encoder.with_capacity(16u64)
+    match v {
+        .Unsigned { v: u } => enc.u64(u),
+        .Negative { v: u } => enc.neg(u),
+        .Text { v: s } => enc.text(s),
+        _ => (),
+    }
+    enc.finish()
+}
+
+/// Encode `h` to deterministic RFC 8949 §4.2 CBOR bytes.
+pub fn Header.encode_cbor(h: Header) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = h.to_cbor_value()?
+    cbor.encode_deterministic(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode a [[Header]] from CBOR bytes (rejecting duplicate map keys and trailing bytes,
+/// while accepting valid non-canonical CBOR encodings per RFC 9052 §3).
+pub fn Header.decode_cbor(data: [u8]) -> Header fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    Header.from_cbor_value(val)?
+}
+
+// ---------------------------------------------------------------------------
+// ProtectedHeader — Verbatim Wire Preservation (RFC 9052 §3)
+// ---------------------------------------------------------------------------
+
+/// Protected COSE header bucket (`empty_or_serialized_map`).
+///
+/// When parsed from CBOR wire bytes, `original_data` retains the exact encoded `bstr`
+/// contents verbatim so signature, MAC, and AEAD verification compute `Sig_structure`,
+/// `MAC_structure`, and `Enc_structure` over the exact original bytes without re-encoding.
+@derive(Eq)
+pub struct ProtectedHeader {
+    /// Original raw bytes from the wire `bstr`, if parsed from serialized input.
+    pub original_data: Option<Vec<u8>> = .None,
+    /// Parsed header map.
+    pub header: Header = Header.new(),
+}
+
+/// Construct an empty [[ProtectedHeader]].
+pub fn ProtectedHeader.empty() -> ProtectedHeader {
+    ProtectedHeader { original_data: .None, header: Header.new() }
+}
+
+/// Construct a [[ProtectedHeader]] from an owned [[Header]].
+pub fn ProtectedHeader.from_header(move header: Header) -> ProtectedHeader {
+    ProtectedHeader { original_data: .None, header }
+}
+
+/// Parse a [[ProtectedHeader]] from the raw bytes inside a CBOR `bstr`.
+///
+/// Per RFC 9052 §3, both a zero-length byte string (`0x40`) and a byte string holding an
+/// encoded empty map (`0x41 0xa0`) are accepted, and `original_data` preserves the exact
+/// input bytes verbatim.
+pub fn ProtectedHeader.from_bytes(data: [u8]) -> ProtectedHeader fails { CoseError } {
+    let raw: Vec<u8> = copy_slice_to_vec(data)
+    if data.len() == 0u64 {
+        return ProtectedHeader { original_data: .Some(move raw), header: Header.new() }
+    }
+    let header: Header = Header.decode_cbor(data)?
+    ProtectedHeader { original_data: .Some(move raw), header }
+}
+
+/// Decode a [[ProtectedHeader]] from a CBOR `bstr` value.
+pub fn ProtectedHeader.from_cbor_bstr(v: cbor.Value) -> ProtectedHeader fails { CoseError } {
+    let .Bytes { v: bs } = v else { fail CoseError.UnexpectedType }
+    ProtectedHeader.from_bytes(bs.view_of())?
+}
+
+/// True when the parsed header has no parameters.
+pub fn ProtectedHeader.is_empty(p: ProtectedHeader) -> bool {
+    p.header.is_empty()
+}
+
+/// Drop preserved `original_data` so subsequent serialization re-encodes `p.header` canonically.
+pub fn ProtectedHeader.clear_original_data(mut p: ProtectedHeader) {
+    p.original_data = .None
+}
+
+/// Return the exact raw bytes representing this protected header bucket (`bstr` contents).
+///
+/// Preserves `original_data` verbatim when present; otherwise returns `[]` for an empty header
+/// (canonical RFC 9052 §3 form) or the deterministic CBOR encoding of `p.header`.
+pub fn ProtectedHeader.raw_bytes(p: ProtectedHeader) -> Vec<u8> fails { CoseError } {
+    if p.original_data is .Some(orig) {
+        return orig.clone()
+    }
+    if p.header.is_empty() {
+        return []
+    }
+    p.header.encode_cbor()?
+}
+
+/// Convert `p` into a CBOR `bstr` value for embedding in COSE envelopes or `*_structure` arrays.
+pub fn ProtectedHeader.to_cbor_bstr(p: ProtectedHeader) -> cbor.Value fails { CoseError } {
+    let raw: Vec<u8> = p.raw_bytes()?
+    cbor.Value.Bytes { v: move raw }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Bucket & Critical Header Validation (RFC 9052 §3 & §3.1)
+// ---------------------------------------------------------------------------
+
+/// Validate RFC 9052 §3 invariants across a protected/unprotected header pair:
+/// - No header parameter label appears in both `protected` and `unprotected`.
+/// - `crit` (label 2) does not appear in `unprotected`.
+/// - `iv` (label 5) and `partial_iv` (label 6) are not both present across the two buckets.
+pub fn validate_header_buckets(protected: ProtectedHeader, unprotected: Header) fails { CoseError } {
+    if !unprotected.crit.is_empty() {
+        fail CoseError.InvalidHeader
+    }
+    if (!protected.header.iv.is_empty() && !unprotected.partial_iv.is_empty()) ||
+       (!protected.header.partial_iv.is_empty() && !unprotected.iv.is_empty()) {
+        fail CoseError.InvalidHeader
+    }
+    let prot_labels: Vec<Label> = protected.header.labels()
+    let unprot_labels: Vec<Label> = unprotected.labels()
+    for i in 0u64..prot_labels.len() {
+        if label_vec_contains(unprot_labels.view_of(), prot_labels[i]) {
+            fail CoseError.DuplicateHeaderParameter
+        }
+    }
+}
+
+/// Validate RFC 9052 §3.1 `crit` header parameters:
+/// - Every label listed in `protected.header.crit` MUST be present in `protected.header`.
+/// - Every label listed in `protected.header.crit` MUST appear in `understood`.
+pub fn validate_critical_headers(protected: ProtectedHeader, understood: [Label]) fails { CoseError } {
+    for i in 0u64..protected.header.crit.len() {
+        let lbl: Label = protected.header.crit[i].clone()
+        if !protected.header.has_label(lbl) {
+            fail CoseError.UnsupportedCriticalHeader
+        }
+        if !label_vec_contains(understood, lbl) {
+            fail CoseError.UnsupportedCriticalHeader
+        }
+    }
+}
+
+/// Run both [[validate_header_buckets]] and [[validate_critical_headers]].
+pub fn validate_headers(protected: ProtectedHeader, unprotected: Header, understood_crit: [Label]) fails { CoseError } {
+    validate_header_buckets(protected, unprotected)?
+    validate_critical_headers(protected, understood_crit)?
+}
+
+/// Return the effective numeric [[Algorithm]] across `protected` and `unprotected` buckets.
+pub fn effective_algorithm(protected: ProtectedHeader, unprotected: Header) -> Option<Algorithm> {
+    if protected.header.alg is .Some(a) {
+        return .Some(a)
+    }
+    unprotected.alg
+}
+
+/// Return the effective `iv` across `protected` and `unprotected` buckets.
+pub fn effective_iv(protected: ProtectedHeader, unprotected: Header) -> Option<Vec<u8>> {
+    if !protected.header.iv.is_empty() {
+        return .Some(protected.header.iv.clone())
+    }
+    if !unprotected.iv.is_empty() {
+        return .Some(unprotected.iv.clone())
+    }
+    .None
+}
+
+/// Return the effective `key_id` (`kid`) across `protected` and `unprotected` buckets.
+pub fn effective_key_id(protected: ProtectedHeader, unprotected: Header) -> Option<Vec<u8>> {
+    if !protected.header.key_id.is_empty() {
+        return .Some(protected.header.key_id.clone())
+    }
+    if !unprotected.key_id.is_empty() {
+        return .Some(unprotected.key_id.clone())
+    }
+    .None
+}

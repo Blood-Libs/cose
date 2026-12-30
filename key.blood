@@ -1,0 +1,694 @@
+/// `COSE_Key` & `COSE_KeySet` (RFC 9052 §7), ergonomic OKP / EC2 / Symmetric / RSA constructors
+/// & extractors, SEC1 point conversion, and RFC 9679 COSE Key Thumbprints.
+namespace cose
+
+priv const SEC1_COMPRESSED_SIGN_0: u8 = 0x02u8
+priv const SEC1_COMPRESSED_SIGN_1: u8 = 0x03u8
+priv const SEC1_UNCOMPRESSED: u8 = 0x04u8
+
+/// A key-type-specific or custom `(label, value)` parameter inside a [[CoseKey]].
+@derive(Eq)
+pub struct KeyParam {
+    /// Integer or text parameter label (e.g., `-1` = `crv`/`k`/`n`, `-2` = `x`/`e`, `-3` = `y`, `-4` = `d`).
+    pub label: Label,
+    /// Parameter CBOR value.
+    pub value: cbor.Value,
+}
+
+/// RFC 9052 §7 cryptographic key object (`COSE_Key`).
+///
+/// ```cddl
+/// COSE_Key = {
+///     1 => tstr / int,          ; kty
+///     ? 2 => bstr,              ; kid
+///     ? 3 => tstr / int,        ; alg
+///     ? 4 => [+ (tstr / int)],  ; key_ops
+///     ? 5 => bstr,              ; Base IV
+///     * label => values
+/// }
+/// ```
+@derive(Eq)
+pub struct CoseKey {
+    /// Mandatory key type (label `1`).
+    pub kty: KeyType,
+    /// Optional key identifier (label `2`, empty means absent).
+    pub key_id: Vec<u8> = [],
+    /// Optional algorithm usage restriction (label `3`).
+    pub alg: Option<Algorithm> = .None,
+    /// Optional permitted key operations (label `4`, empty means absent).
+    pub key_ops: Vec<KeyOperation> = [],
+    /// Optional base initialization vector (label `5`, empty means absent).
+    pub base_iv: Vec<u8> = [],
+    /// Key-type-specific and additional parameters outside labels `1..=5`.
+    pub params: Vec<KeyParam> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Constructors
+// ---------------------------------------------------------------------------
+
+/// Construct an `OKP` public key (`kty = 1`, `crv = -1`, `x = -2`).
+pub fn CoseKey.new_okp_public(crv: EllipticCurve, move x: Vec<u8>) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(OKP_PARAM_CRV), value: cbor.Value.from_i64(crv.to_i64()) },
+        KeyParam { label: .Int(OKP_PARAM_X), value: cbor.Value.Bytes { v: move x } },
+    ]
+    CoseKey { kty: .OKP, params }
+}
+
+/// Construct an `OKP` private key (`kty = 1`, `crv = -1`, `x = -2`, `d = -4`).
+pub fn CoseKey.new_okp_private(crv: EllipticCurve, move x: Vec<u8>, move d: Vec<u8>) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(OKP_PARAM_CRV), value: cbor.Value.from_i64(crv.to_i64()) },
+        KeyParam { label: .Int(OKP_PARAM_X), value: cbor.Value.Bytes { v: move x } },
+        KeyParam { label: .Int(OKP_PARAM_D), value: cbor.Value.Bytes { v: move d } },
+    ]
+    CoseKey { kty: .OKP, params }
+}
+
+/// Construct an `OKP` Ed25519 public key (`kty = OKP`, `alg = EdDSA`, `crv = Ed25519`, `x`).
+pub fn CoseKey.new_ed25519_public(public_key: [u8; 32]) -> CoseKey {
+    let k: CoseKey = CoseKey.new_okp_public(.Ed25519, array32_to_vec(public_key))
+    k.alg = .Some(.EdDSA)
+    k
+}
+
+/// Construct an `OKP` Ed25519 private key from a 32-byte RFC 8032 seed, automatically deriving `x`.
+pub fn CoseKey.new_ed25519_private(seed: [u8; 32]) -> CoseKey {
+    let pub_key: [u8; 32] = std.crypto.ed25519_public(seed)
+    let k: CoseKey = CoseKey.new_okp_private(.Ed25519, array32_to_vec(pub_key), array32_to_vec(seed))
+    k.alg = .Some(.EdDSA)
+    k
+}
+
+/// Construct an `EC2` public key (`kty = 2`, `crv = -1`, `x = -2`, `y = -3`).
+pub fn CoseKey.new_ec2_public(crv: EllipticCurve, move x: Vec<u8>, move y: Vec<u8>) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(EC2_PARAM_CRV), value: cbor.Value.from_i64(crv.to_i64()) },
+        KeyParam { label: .Int(EC2_PARAM_X), value: cbor.Value.Bytes { v: move x } },
+        KeyParam { label: .Int(EC2_PARAM_Y), value: cbor.Value.Bytes { v: move y } },
+    ]
+    CoseKey { kty: .EC2, params }
+}
+
+/// Construct a point-compressed `EC2` public key (`y = bool` sign bit, RFC 9052 §13.1.1).
+pub fn CoseKey.new_ec2_public_y_sign(crv: EllipticCurve, move x: Vec<u8>, y_sign: bool) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(EC2_PARAM_CRV), value: cbor.Value.from_i64(crv.to_i64()) },
+        KeyParam { label: .Int(EC2_PARAM_X), value: cbor.Value.Bytes { v: move x } },
+        KeyParam { label: .Int(EC2_PARAM_Y), value: cbor.Value.Bool { v: y_sign } },
+    ]
+    CoseKey { kty: .EC2, params }
+}
+
+/// Construct an `EC2` private key (`kty = 2`, `crv = -1`, `x = -2`, `y = -3`, `d = -4`).
+pub fn CoseKey.new_ec2_private(crv: EllipticCurve, move x: Vec<u8>, move y: Vec<u8>, move d: Vec<u8>) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(EC2_PARAM_CRV), value: cbor.Value.from_i64(crv.to_i64()) },
+        KeyParam { label: .Int(EC2_PARAM_X), value: cbor.Value.Bytes { v: move x } },
+        KeyParam { label: .Int(EC2_PARAM_Y), value: cbor.Value.Bytes { v: move y } },
+        KeyParam { label: .Int(EC2_PARAM_D), value: cbor.Value.Bytes { v: move d } },
+    ]
+    CoseKey { kty: .EC2, params }
+}
+
+/// Construct an `EC2` NIST P-256 public key (`alg = ES256`, `crv = P256`, 32-byte `x` and `y`).
+pub fn CoseKey.new_p256_public(x: [u8; 32], y: [u8; 32]) -> CoseKey {
+    let k: CoseKey = CoseKey.new_ec2_public(.P256, array32_to_vec(x), array32_to_vec(y))
+    k.alg = .Some(.ES256)
+    k
+}
+
+/// Construct an `EC2` NIST P-256 private key (`alg = ES256`, `crv = P256`, 32-byte `x`, `y`, `d`).
+pub fn CoseKey.new_p256_private(x: [u8; 32], y: [u8; 32], d: [u8; 32]) -> CoseKey {
+    let k: CoseKey = CoseKey.new_ec2_private(.P256, array32_to_vec(x), array32_to_vec(y), array32_to_vec(d))
+    k.alg = .Some(.ES256)
+    k
+}
+
+/// Construct an `EC2` public key from a SEC1 / ANSI X9.62 octet string (`0x02`/`0x03`/`0x04`).
+pub fn CoseKey.from_ec2_sec1(crv: EllipticCurve, sec1: [u8]) -> CoseKey fails { CoseError } {
+    if sec1.len() < 2u64 {
+        fail CoseError.InvalidKey
+    }
+    let prefix: u8 = sec1[0]
+    let rest: [u8] = sec1[1..sec1.len()]
+    if prefix == SEC1_COMPRESSED_SIGN_0 {
+        return CoseKey.new_ec2_public_y_sign(crv, copy_slice_to_vec(rest), false)
+    }
+    if prefix == SEC1_COMPRESSED_SIGN_1 {
+        return CoseKey.new_ec2_public_y_sign(crv, copy_slice_to_vec(rest), true)
+    }
+    if prefix == SEC1_UNCOMPRESSED && (rest.len() % 2u64) == 0u64 && rest.len() > 0u64 {
+        let half: u64 = rest.len() / 2u64
+        return CoseKey.new_ec2_public(crv, copy_slice_to_vec(rest[0..half]), copy_slice_to_vec(rest[half..rest.len()]))
+    }
+    fail CoseError.InvalidKey
+}
+
+/// Construct a `Symmetric` key (`kty = 4`, `k = -1`).
+pub fn CoseKey.new_symmetric(move key_bytes: Vec<u8>) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(SYMMETRIC_PARAM_K), value: cbor.Value.Bytes { v: move key_bytes } },
+    ]
+    CoseKey { kty: .Symmetric, params }
+}
+
+/// Construct an `RSA` public key (`kty = 3`, `n = -1`, `e = -2`).
+pub fn CoseKey.new_rsa_public(move n: Vec<u8>, move e: Vec<u8>) -> CoseKey {
+    let params: Vec<KeyParam> = [
+        KeyParam { label: .Int(RSA_PARAM_N), value: cbor.Value.Bytes { v: move n } },
+        KeyParam { label: .Int(RSA_PARAM_E), value: cbor.Value.Bytes { v: move e } },
+    ]
+    CoseKey { kty: .RSA, params }
+}
+
+// ---------------------------------------------------------------------------
+// Builder Helpers & Parameter Accessors
+// ---------------------------------------------------------------------------
+
+/// Set `key_id` (`kid`, label 2).
+pub fn CoseKey.with_key_id(move k: CoseKey, move kid: Vec<u8>) -> CoseKey {
+    k.key_id = move kid
+    k
+}
+
+/// Set `alg` (label 3).
+pub fn CoseKey.with_alg(move k: CoseKey, alg: Algorithm) -> CoseKey {
+    k.alg = .Some(alg)
+    k
+}
+
+/// Append a permitted [[KeyOperation]] to `key_ops` (label 4) if not already present.
+pub fn CoseKey.with_key_op(move k: CoseKey, op: KeyOperation) -> CoseKey {
+    let exists: bool = false
+    for i in 0u64..k.key_ops.len() {
+        if k.key_ops[i] == op {
+            exists = true
+        }
+    }
+    if !exists {
+        k.key_ops.push(op)
+    }
+    k
+}
+
+/// Set `base_iv` (label 5).
+pub fn CoseKey.with_base_iv(move k: CoseKey, move base_iv: Vec<u8>) -> CoseKey {
+    k.base_iv = move base_iv
+    k
+}
+
+/// Append an extra integer-labeled parameter (outside core labels `1..=5`).
+pub fn CoseKey.with_int_param(move k: CoseKey, label: i64, move value: cbor.Value) -> CoseKey fails { CoseError } {
+    if label >= 1i64 && label <= 5i64 {
+        fail CoseError.DuplicateMapKey
+    }
+    k.params.push(KeyParam { label: .Int(label), value })
+    k
+}
+
+/// Append an extra text-labeled parameter.
+pub fn CoseKey.with_text_param(move k: CoseKey, move label: str, move value: cbor.Value) -> CoseKey {
+    k.params.push(KeyParam { label: .Text(move label), value })
+    k
+}
+
+/// Look up a parameter in `k.params` by [[Label]].
+pub fn CoseKey.get_param(k: CoseKey, label: Label) -> Option<cbor.Value> {
+    for i in 0u64..k.params.len() {
+        if k.params[i].label == label {
+            return .Some(k.params[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Look up an integer-labeled parameter in `k.params`.
+pub fn CoseKey.get_int_param(k: CoseKey, label: i64) -> Option<cbor.Value> {
+    k.get_param(.Int(label))
+}
+
+/// Extract an `i64` parameter from `k.params`.
+priv fn get_required_i64_param(k: CoseKey, label: i64) -> i64 fails { CoseError } {
+    let .Some(val) = k.get_int_param(label) else { fail CoseError.InvalidKey }
+    let .Some(n) = val.as_i64() else { fail CoseError.InvalidKey }
+    n
+}
+
+/// Extract a byte-string parameter from `k.params`.
+priv fn get_required_bstr_param(k: CoseKey, label: i64) -> Vec<u8> fails { CoseError } {
+    let .Some(val) = k.get_int_param(label) else { fail CoseError.InvalidKey }
+    let .Bytes { v: bs } = val else { fail CoseError.InvalidKey }
+    bs
+}
+
+// ---------------------------------------------------------------------------
+// Key Material Extractors
+// ---------------------------------------------------------------------------
+
+/// Extract the [[EllipticCurve]] of an `OKP` or `EC2` key.
+pub fn CoseKey.curve(k: CoseKey) -> EllipticCurve fails { CoseError } {
+    if !(k.kty is .OKP | .EC2) {
+        fail CoseError.InvalidKey
+    }
+    let crv_id: i64 = get_required_i64_param(k, OKP_PARAM_CRV)?
+    let .Some(crv) = EllipticCurve.from_i64(crv_id) else { fail CoseError.InvalidKey }
+    crv
+}
+
+/// Extract the 32-byte Ed25519 public key (`x`) from an `OKP` / `Ed25519` key.
+pub fn CoseKey.ed25519_public_key(k: CoseKey) -> [u8; 32] fails { CoseError } {
+    if k.kty != .OKP {
+        fail CoseError.InvalidKey
+    }
+    let crv: EllipticCurve = k.curve()?
+    if crv != .Ed25519 {
+        fail CoseError.InvalidKey
+    }
+    let x: Vec<u8> = get_required_bstr_param(k, OKP_PARAM_X)?
+    slice_to_array32(x.view_of())?
+}
+
+/// Extract the 32-byte Ed25519 private seed (`d`) from an `OKP` / `Ed25519` key.
+pub fn CoseKey.ed25519_private_seed(k: CoseKey) -> [u8; 32] fails { CoseError } {
+    if k.kty != .OKP {
+        fail CoseError.InvalidKey
+    }
+    let crv: EllipticCurve = k.curve()?
+    if crv != .Ed25519 {
+        fail CoseError.InvalidKey
+    }
+    let d: Vec<u8> = get_required_bstr_param(k, OKP_PARAM_D)?
+    slice_to_array32(d.view_of())?
+}
+
+/// Extract `(x, y)` uncompressed coordinates from an `EC2` key (verifying equal byte length).
+pub fn CoseKey.ec2_coordinates(k: CoseKey) -> (Vec<u8>, Vec<u8>) fails { CoseError } {
+    if k.kty != .EC2 {
+        fail CoseError.InvalidKey
+    }
+    let x: Vec<u8> = get_required_bstr_param(k, EC2_PARAM_X)?
+    let y: Vec<u8> = get_required_bstr_param(k, EC2_PARAM_Y)?
+    if x.len() == 0u64 || x.len() != y.len() {
+        fail CoseError.InvalidKey
+    }
+    (x, y)
+}
+
+/// Extract the private scalar `d` from an `EC2` key.
+pub fn CoseKey.ec2_private_d(k: CoseKey) -> Vec<u8> fails { CoseError } {
+    if k.kty != .EC2 {
+        fail CoseError.InvalidKey
+    }
+    let d: Vec<u8> = get_required_bstr_param(k, EC2_PARAM_D)?
+    if d.is_empty() {
+        fail CoseError.InvalidKey
+    }
+    d
+}
+
+/// Convert an `EC2` public key into a SEC1 / ANSI X9.62 octet string (`0x02`/`0x03`/`0x04`).
+pub fn CoseKey.to_sec1_octet_string(k: CoseKey) -> Vec<u8> fails { CoseError } {
+    if k.kty != .EC2 {
+        fail CoseError.InvalidKey
+    }
+    let x: Vec<u8> = get_required_bstr_param(k, EC2_PARAM_X)?
+    let .Some(y_val) = k.get_int_param(EC2_PARAM_Y) else { fail CoseError.InvalidKey }
+    match y_val {
+        .Bool { v: sign } => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + x.len())
+            out.push(if sign { SEC1_COMPRESSED_SIGN_1 } else { SEC1_COMPRESSED_SIGN_0 })
+            out.push_bytes(x.view_of())
+            out
+        },
+        .Bytes { v: y } => {
+            if x.len() != y.len() {
+                fail CoseError.InvalidKey
+            }
+            let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + x.len() + y.len())
+            out.push(SEC1_UNCOMPRESSED)
+            out.push_bytes(x.view_of())
+            out.push_bytes(y.view_of())
+            out
+        },
+        _ => fail CoseError.InvalidKey,
+    }
+}
+
+/// Extract raw symmetric key bytes (`k`, label `-1`) from a `Symmetric` key.
+pub fn CoseKey.symmetric_key(k: CoseKey) -> Vec<u8> fails { CoseError } {
+    if k.kty != .Symmetric {
+        fail CoseError.InvalidKey
+    }
+    get_required_bstr_param(k, SYMMETRIC_PARAM_K)?
+}
+
+/// Extract `(n, e)` public components from an `RSA` key.
+pub fn CoseKey.rsa_public_components(k: CoseKey) -> (Vec<u8>, Vec<u8>) fails { CoseError } {
+    if k.kty != .RSA {
+        fail CoseError.InvalidKey
+    }
+    let n: Vec<u8> = get_required_bstr_param(k, RSA_PARAM_N)?
+    let e: Vec<u8> = get_required_bstr_param(k, RSA_PARAM_E)?
+    if n.is_empty() || e.is_empty() {
+        fail CoseError.InvalidKey
+    }
+    (n, e)
+}
+
+// ---------------------------------------------------------------------------
+// Canonicalization & CBOR Serialization
+// ---------------------------------------------------------------------------
+
+/// Reorder `k.params` according to the requested CBOR map-key ordering.
+pub fn CoseKey.canonicalize(mut k: CoseKey, ordering: CborOrdering) {
+    match ordering {
+        .Lexicographic => {
+            k.params.sort_by { a, b => Label.cmp_deterministic(a.label, b.label) }
+        },
+        .LengthFirstLexicographic => {
+            k.params.sort_by { a, b => Label.cmp_length_first(a.label, b.label) }
+        },
+    }
+}
+
+/// Decode a [[CoseKey]] from a `cbor.Value`.
+pub fn CoseKey.from_cbor_value(v: cbor.Value) -> CoseKey fails { CoseError } {
+    let .Map { entries } = v else { fail CoseError.UnexpectedType }
+    let kty_opt: Option<KeyType> = .None
+    let key_id: Vec<u8> = []
+    let alg: Option<Algorithm> = .None
+    let key_ops: Vec<KeyOperation> = []
+    let base_iv: Vec<u8> = []
+    let params: Vec<KeyParam> = []
+    let seen: Vec<Label> = Vec.with_capacity<Label>(entries.len())
+
+    for i in 0u64..entries.len() {
+        let label: Label = Label.from_cbor(entries[i].key)?
+        if label_vec_contains(seen.view_of(), label) {
+            fail CoseError.DuplicateMapKey
+        }
+        seen.push(label.clone())
+        let val: cbor.Value = entries[i].value.clone()
+
+        if label is .Int(id) {
+            if id == KEY_PARAM_KTY {
+                let .Some(n) = val.as_i64() else { fail CoseError.UnexpectedType }
+                let .Some(kt) = KeyType.from_i64(n) else { fail CoseError.UnregisteredValue }
+                kty_opt = .Some(kt)
+            } else if id == KEY_PARAM_KID {
+                let .Bytes { v: bs } = val else { fail CoseError.UnexpectedType }
+                if bs.is_empty() { fail CoseError.InvalidKey }
+                key_id = move bs
+            } else if id == KEY_PARAM_ALG {
+                let .Some(n) = val.as_i64() else { fail CoseError.UnexpectedType }
+                if n == 0i64 { fail CoseError.UnregisteredValue }
+                alg = .Some(Algorithm.from_i64(n))
+            } else if id == KEY_PARAM_KEY_OPS {
+                let .Array { items } = val else { fail CoseError.UnexpectedType }
+                if items.is_empty() { fail CoseError.InvalidKey }
+                for j in 0u64..items.len() {
+                    let .Some(n) = items[j].as_i64() else { fail CoseError.UnexpectedType }
+                    let .Some(op) = KeyOperation.from_i64(n) else { fail CoseError.UnregisteredValue }
+                    for existing in key_ops {
+                        if existing == op { fail CoseError.InvalidKey }
+                    }
+                    key_ops.push(op)
+                }
+            } else if id == KEY_PARAM_BASE_IV {
+                let .Bytes { v: bs } = val else { fail CoseError.UnexpectedType }
+                if bs.is_empty() { fail CoseError.InvalidKey }
+                base_iv = move bs
+            } else {
+                params.push(KeyParam { label: move label, value: move val })
+            }
+        } else {
+            params.push(KeyParam { label: move label, value: move val })
+        }
+    }
+
+    let .Some(kty) = kty_opt else { fail CoseError.MissingKty }
+    CoseKey { kty, key_id, alg, key_ops, base_iv, params }
+}
+
+/// Convert `k` into a `cbor.Value` map (preserving `params` order; rejecting duplicate labels).
+pub fn CoseKey.to_cbor_value(k: CoseKey) -> cbor.Value fails { CoseError } {
+    let entries: Vec<cbor.MapEntry> = []
+    let seen: Vec<Label> = []
+
+    seen.push(.Int(KEY_PARAM_KTY))
+    entries.push(cbor.MapEntry {
+        key: cbor.Value.Unsigned { v: 1u64 },
+        value: cbor.Value.from_i64(k.kty.to_i64()),
+    })
+    if !k.key_id.is_empty() {
+        seen.push(.Int(KEY_PARAM_KID))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 2u64 },
+            value: cbor.Value.Bytes { v: k.key_id.clone() },
+        })
+    }
+    if k.alg is .Some(a) {
+        let id: i64 = a.to_i64()
+        if id == 0i64 { fail CoseError.UnregisteredValue }
+        seen.push(.Int(KEY_PARAM_ALG))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 3u64 },
+            value: cbor.Value.from_i64(id),
+        })
+    }
+    if !k.key_ops.is_empty() {
+        seen.push(.Int(KEY_PARAM_KEY_OPS))
+        let ops: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(k.key_ops.len())
+        for i in 0u64..k.key_ops.len() {
+            for j in 0u64..i {
+                if k.key_ops[j] == k.key_ops[i] {
+                    fail CoseError.InvalidKey
+                }
+            }
+            ops.push(cbor.Value.from_i64(k.key_ops[i].to_i64()))
+        }
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 4u64 },
+            value: cbor.Value.Array { items: move ops },
+        })
+    }
+    if !k.base_iv.is_empty() {
+        seen.push(.Int(KEY_PARAM_BASE_IV))
+        entries.push(cbor.MapEntry {
+            key: cbor.Value.Unsigned { v: 5u64 },
+            value: cbor.Value.Bytes { v: k.base_iv.clone() },
+        })
+    }
+    for i in 0u64..k.params.len() {
+        let lbl: Label = k.params[i].label.clone()
+        if lbl is .Int(id) && id >= 1i64 && id <= 5i64 {
+            fail CoseError.DuplicateMapKey
+        }
+        if label_vec_contains(seen.view_of(), lbl) {
+            fail CoseError.DuplicateMapKey
+        }
+        seen.push(lbl.clone())
+        entries.push(cbor.MapEntry {
+            key: lbl.to_cbor(),
+            value: k.params[i].value.clone(),
+        })
+    }
+    cbor.Value.Map { entries }
+}
+
+/// Encode `k` to CBOR bytes (preserving `params` order; call [[CoseKey.canonicalize]] or
+/// [[CoseKey.encode_deterministic]] for canonical key ordering).
+pub fn CoseKey.encode_cbor(k: CoseKey) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = k.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Encode `k` to RFC 8949 §4.2 Core Deterministic CBOR bytes.
+pub fn CoseKey.encode_deterministic(k: CoseKey) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = k.to_cbor_value()?
+    cbor.encode_deterministic(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode a [[CoseKey]] from CBOR bytes (rejecting duplicate map keys and trailing bytes).
+pub fn CoseKey.decode_cbor(data: [u8]) -> CoseKey fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseKey.from_cbor_value(val)?
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9679 — COSE Key Thumbprint
+// ---------------------------------------------------------------------------
+
+/// Build the canonical RFC 9679 §3 deterministic CBOR map bytes over the required
+/// key-type parameters (excluding optional fields such as `kid`, `alg`, `key_ops`, `base_iv`, and private `d`).
+///
+/// Supported key types (RFC 9679 §3):
+/// - `OKP (1)`: `{ 1: 1, -1: crv, -2: x }`
+/// - `EC2 (2)`: `{ 1: 2, -1: crv, -2: x, -3: y }` (uncompressed `bstr` `y` required)
+/// - `RSA (3)`: `{ 1: 3, -1: n, -2: e }`
+/// - `Symmetric (4)`: `{ 1: 4, -1: k }`
+pub fn CoseKey.thumbprint_cbor(k: CoseKey) -> Vec<u8> fails { CoseError } {
+    let entries: Vec<cbor.MapEntry> = []
+    entries.push(cbor.MapEntry {
+        key: cbor.Value.Unsigned { v: 1u64 },
+        value: cbor.Value.from_i64(k.kty.to_i64()),
+    })
+    match k.kty {
+        .OKP => {
+            let .Some(crv_val) = k.get_int_param(OKP_PARAM_CRV) else { fail CoseError.ThumbprintError }
+            let .Some(crv_i64) = crv_val.as_i64() else { fail CoseError.ThumbprintError }
+            let .Some(x_val) = k.get_int_param(OKP_PARAM_X) else { fail CoseError.ThumbprintError }
+            let .Bytes { v: x } = x_val else { fail CoseError.ThumbprintError }
+            if x.is_empty() { fail CoseError.ThumbprintError }
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(OKP_PARAM_CRV),
+                value: cbor.Value.from_i64(crv_i64),
+            })
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(OKP_PARAM_X),
+                value: cbor.Value.Bytes { v: move x },
+            })
+        },
+        .EC2 => {
+            let .Some(crv_val) = k.get_int_param(EC2_PARAM_CRV) else { fail CoseError.ThumbprintError }
+            let .Some(crv_i64) = crv_val.as_i64() else { fail CoseError.ThumbprintError }
+            let .Some(x_val) = k.get_int_param(EC2_PARAM_X) else { fail CoseError.ThumbprintError }
+            let .Bytes { v: x } = x_val else { fail CoseError.ThumbprintError }
+            let .Some(y_val) = k.get_int_param(EC2_PARAM_Y) else { fail CoseError.ThumbprintError }
+            let .Bytes { v: y } = y_val else { fail CoseError.ThumbprintError }
+            if x.is_empty() || y.is_empty() || x.len() != y.len() {
+                fail CoseError.ThumbprintError
+            }
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(EC2_PARAM_CRV),
+                value: cbor.Value.from_i64(crv_i64),
+            })
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(EC2_PARAM_X),
+                value: cbor.Value.Bytes { v: move x },
+            })
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(EC2_PARAM_Y),
+                value: cbor.Value.Bytes { v: move y },
+            })
+        },
+        .RSA => {
+            let .Some(n_val) = k.get_int_param(RSA_PARAM_N) else { fail CoseError.ThumbprintError }
+            let .Bytes { v: n } = n_val else { fail CoseError.ThumbprintError }
+            let .Some(e_val) = k.get_int_param(RSA_PARAM_E) else { fail CoseError.ThumbprintError }
+            let .Bytes { v: e } = e_val else { fail CoseError.ThumbprintError }
+            if n.is_empty() || e.is_empty() { fail CoseError.ThumbprintError }
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(RSA_PARAM_N),
+                value: cbor.Value.Bytes { v: move n },
+            })
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(RSA_PARAM_E),
+                value: cbor.Value.Bytes { v: move e },
+            })
+        },
+        .Symmetric => {
+            let .Some(k_val) = k.get_int_param(SYMMETRIC_PARAM_K) else { fail CoseError.ThumbprintError }
+            let .Bytes { v: raw } = k_val else { fail CoseError.ThumbprintError }
+            if raw.is_empty() { fail CoseError.ThumbprintError }
+            entries.push(cbor.MapEntry {
+                key: cbor.Value.from_i64(SYMMETRIC_PARAM_K),
+                value: cbor.Value.Bytes { v: move raw },
+            })
+        },
+        _ => fail CoseError.ThumbprintError,
+    }
+    let map_val: cbor.Value = cbor.Value.Map { entries }
+    cbor.encode_deterministic(map_val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Compute the 32-byte RFC 9679 SHA-256 COSE Key Thumbprint over canonical deterministic CBOR.
+pub fn CoseKey.thumbprint_sha256(k: CoseKey) -> [u8; 32] fails { CoseError } {
+    let canonical: Vec<u8> = k.thumbprint_cbor()?
+    std.crypto.sha256(canonical.view_of())
+}
+
+/// Compute the RFC 9679 §6 COSE Key Thumbprint URI (`urn:ietf:params:oauth:ckt:sha-256:<b64url>`).
+pub fn CoseKey.thumbprint_uri_sha256(k: CoseKey) -> str fails { CoseError } {
+    let digest: [u8; 32] = k.thumbprint_sha256()?
+    let b64: str = std.enc.base64_str(digest[0..32], .UrlNoPad)
+    "urn:ietf:params:oauth:ckt:sha-256:${b64}"
+}
+
+// ---------------------------------------------------------------------------
+// CoseKeySet — Collection of COSE_Key (RFC 9052 §7)
+// ---------------------------------------------------------------------------
+
+/// A CBOR array of [[CoseKey]] objects (`COSE_KeySet = [+ COSE_Key]`).
+@derive(Eq)
+pub struct CoseKeySet {
+    /// Keys contained in the set.
+    pub keys: Vec<CoseKey> = [],
+}
+
+/// Create an empty [[CoseKeySet]].
+pub fn CoseKeySet.new() -> CoseKeySet {
+    CoseKeySet { keys: [] }
+}
+
+/// Number of keys in `ks`.
+@inline
+pub fn CoseKeySet.len(ks: CoseKeySet) -> u64 {
+    ks.keys.len()
+}
+
+/// True when `ks` has no keys.
+@inline
+pub fn CoseKeySet.is_empty(ks: CoseKeySet) -> bool {
+    ks.keys.is_empty()
+}
+
+/// Append a key to `ks`.
+pub fn CoseKeySet.push(mut ks: CoseKeySet, move key: CoseKey) {
+    ks.keys.push(move key)
+}
+
+/// Find the first key in `ks` whose `key_id` matches `kid`.
+pub fn CoseKeySet.find_by_kid(ks: CoseKeySet, kid: [u8]) -> Option<CoseKey> {
+    for i in 0u64..ks.keys.len() {
+        if std.bytes.eq(ks.keys[i].key_id.view_of(), kid) {
+            return .Some(ks.keys[i].clone())
+        }
+    }
+    .None
+}
+
+/// Convert `ks` into a `cbor.Value` array.
+pub fn CoseKeySet.to_cbor_value(ks: CoseKeySet) -> cbor.Value fails { CoseError } {
+    let items: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(ks.keys.len())
+    for i in 0u64..ks.keys.len() {
+        items.push(ks.keys[i].to_cbor_value()?)
+    }
+    cbor.Value.Array { items }
+}
+
+/// Decode a [[CoseKeySet]] from a `cbor.Value`.
+pub fn CoseKeySet.from_cbor_value(v: cbor.Value) -> CoseKeySet fails { CoseError } {
+    let .Array { items } = v else { fail CoseError.UnexpectedType }
+    let keys: Vec<CoseKey> = Vec.with_capacity<CoseKey>(items.len())
+    for i in 0u64..items.len() {
+        keys.push(CoseKey.from_cbor_value(items[i])?)
+    }
+    CoseKeySet { keys }
+}
+
+/// Encode `ks` to CBOR bytes.
+pub fn CoseKeySet.encode_cbor(ks: CoseKeySet) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = ks.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode a [[CoseKeySet]] from CBOR bytes.
+pub fn CoseKeySet.decode_cbor(data: [u8]) -> CoseKeySet fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseKeySet.from_cbor_value(val)?
+}

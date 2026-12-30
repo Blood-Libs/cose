@@ -1,0 +1,177 @@
+/// Tests for `COSE_Key`, `COSE_KeySet`, RFC 8152 §C.7 vectors, OKP/EC2/Symmetric/RSA helpers,
+/// SEC1 conversion, canonicalization, and RFC 9679 COSE Key Thumbprints.
+namespace cose
+
+test "RFC 8152 C.7.1 & C.7.2 public/private COSE_Key and COSE_KeySet vectors" {
+    // Public EC2 P-256 key (meriadoc.brandybuck@buckland.example)
+    let k1: CoseKey = CoseKey.new_ec2_public(
+        .P256,
+        hex_to_vec("65eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d")?,
+        hex_to_vec("1e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c")?,
+    ).with_key_id(std.bytes.of_str("meriadoc.brandybuck@buckland.example"))
+    let expected1: str = "a501020258246d65726961646f632e6272616e64796275636b406275636b6c616e642e6578616d706c65200121582065eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d2258201e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c"
+    assert vec_to_hex(k1.encode_cbor()?.view_of()) == expected1
+    assert CoseKey.decode_cbor(hex_to_vec(expected1)?.view_of())? == k1
+
+    // Public EC2 P-256 key (kid = "11")
+    let k2: CoseKey = CoseKey.new_ec2_public(
+        .P256,
+        hex_to_vec("bac5b11cad8f99f9c72b05cf4b9e26d244dc189f745228255a219a86d6a09eff")?,
+        hex_to_vec("20138bf82dc1b6d562be0fa54ab7804a3a64b6d72ccfed6b6fb6ed28bbfc117e")?,
+    ).with_key_id(std.bytes.of_str("11"))
+    let expected2: str = "a50102024231312001215820bac5b11cad8f99f9c72b05cf4b9e26d244dc189f745228255a219a86d6a09eff22582020138bf82dc1b6d562be0fa54ab7804a3a64b6d72ccfed6b6fb6ed28bbfc117e"
+    assert vec_to_hex(k2.encode_cbor()?.view_of()) == expected2
+    assert CoseKey.decode_cbor(hex_to_vec(expected2)?.view_of())? == k2
+
+    // Private EC2 P-256 key (meriadoc)
+    let k1_priv: CoseKey = CoseKey.new_ec2_private(
+        .P256,
+        hex_to_vec("65eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d")?,
+        hex_to_vec("1e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c")?,
+        hex_to_vec("aff907c99f9ad3aae6c4cdf21122bce2bd68b5283e6907154ad911840fa208cf")?,
+    ).with_key_id(std.bytes.of_str("meriadoc.brandybuck@buckland.example"))
+    let expected_priv: str = "a601020258246d65726961646f632e6272616e64796275636b406275636b6c616e642e6578616d706c65200121582065eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d2258201e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c235820aff907c99f9ad3aae6c4cdf21122bce2bd68b5283e6907154ad911840fa208cf"
+    assert vec_to_hex(k1_priv.encode_cbor()?.view_of()) == expected_priv
+    assert CoseKey.decode_cbor(hex_to_vec(expected_priv)?.view_of())? == k1_priv
+
+    // Symmetric key (our-secret)
+    let k_sym: CoseKey = CoseKey.new_symmetric(
+        hex_to_vec("849b57219dae48de646d07dbb533566e976686457c1491be3a76dcea6c427188")?,
+    ).with_key_id(std.bytes.of_str("our-secret"))
+    let expected_sym: str = "a30104024a6f75722d736563726574205820849b57219dae48de646d07dbb533566e976686457c1491be3a76dcea6c427188"
+    assert vec_to_hex(k_sym.encode_cbor()?.view_of()) == expected_sym
+    assert std.bytes.eq(
+        k_sym.symmetric_key()?.view_of(),
+        hex_to_vec("849b57219dae48de646d07dbb533566e976686457c1491be3a76dcea6c427188")?.view_of(),
+    )
+
+    // CoseKeySet encode/decode & find_by_kid
+    let ks: CoseKeySet = CoseKeySet.new()
+    ks.push(k1.clone())
+    ks.push(k2.clone())
+    ks.push(k_sym.clone())
+    let ks_wire: Vec<u8> = ks.encode_cbor()?
+    let ks_dec: CoseKeySet = CoseKeySet.decode_cbor(ks_wire.view_of())?
+    assert ks_dec == ks
+    assert ks_dec.find_by_kid(std.bytes.of_str("11").view_of()) == .Some(k2)
+    assert ks_dec.find_by_kid(std.bytes.of_str("our-secret").view_of()) == .Some(k_sym)
+    assert ks_dec.find_by_kid(std.bytes.of_str("unknown").view_of()) == .None
+}
+
+test "OKP Ed25519 key derivation, extractors, and RFC 8032 TV1" {
+    let seed_vec: Vec<u8> = hex_to_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let seed: [u8; 32] = slice_to_array32(seed_vec.view_of())?
+    let priv_key: CoseKey = CoseKey.new_ed25519_private(seed)
+        .with_key_id(std.bytes.of_str("ed-1"))
+        .with_key_op(.Sign)
+        .with_key_op(.Verify)
+
+    assert priv_key.kty == .OKP
+    assert priv_key.alg == .Some(.EdDSA)
+    assert priv_key.curve()? == .Ed25519
+    let pk: [u8; 32] = priv_key.ed25519_public_key()?
+    assert vec_to_hex(pk[0..32]) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let extracted_seed: [u8; 32] = priv_key.ed25519_private_seed()?
+    assert std.bytes.eq(extracted_seed[0..32], seed[0..32])
+
+    // Round-trip CBOR
+    let wire: Vec<u8> = priv_key.encode_deterministic()?
+    let decoded: CoseKey = CoseKey.decode_cbor(wire.view_of())?
+    assert decoded == priv_key
+    assert std.bytes.eq(decoded.ed25519_public_key()?[0..32], pk[0..32])
+}
+
+test "EC2 SEC1 octet string conversion and canonicalization (RFC 8949 vs RFC 7049)" {
+    // Uncompressed SEC1
+    let k_uncomp: CoseKey = CoseKey.from_ec2_sec1(.P256, hex_to_vec("0412345678")?.view_of())?
+    assert vec_to_hex(k_uncomp.to_sec1_octet_string()?.view_of()) == "0412345678"
+    assert vec_to_hex(k_uncomp.encode_cbor()?.view_of()) == "a4010220012142123422425678"
+
+    // Compressed SEC1 sign=0 (0x02) and sign=1 (0x03)
+    let k_c0: CoseKey = CoseKey.from_ec2_sec1(.P256, hex_to_vec("0201020304")?.view_of())?
+    assert vec_to_hex(k_c0.to_sec1_octet_string()?.view_of()) == "0201020304"
+    assert vec_to_hex(k_c0.encode_cbor()?.view_of()) == "a40102200121440102030422f4"
+
+    let k_c1: CoseKey = CoseKey.from_ec2_sec1(.P256, hex_to_vec("03333333")?.view_of())?
+    assert vec_to_hex(k_c1.to_sec1_octet_string()?.view_of()) == "03333333"
+    assert vec_to_hex(k_c1.encode_cbor()?.view_of()) == "a401022001214333333322f5"
+
+    // Invalid SEC1 points rejected
+    let bad_sec1_res: Result<CoseKey, CoseError> = try CoseKey.from_ec2_sec1(.P256, hex_to_vec("041122334455")?.view_of())
+    assert bad_sec1_res.err() == .Some(.InvalidKey)
+
+    // Canonicalization matching google/coset test_key_canonicalize:
+    // Input has {3: -7, 1234: 1, 1: 1, "a": 1}
+    let unsorted: Vec<u8> = hex_to_vec("a403261904d2010101616101")?
+    let key: CoseKey = CoseKey.decode_cbor(unsorted.view_of())?
+    key.canonicalize(.LengthFirstLexicographic)
+    assert vec_to_hex(key.encode_cbor()?.view_of()) == "a4010103266161011904d201"
+    key.canonicalize(.Lexicographic)
+    assert vec_to_hex(key.encode_cbor()?.view_of()) == "a4010103261904d201616101"
+}
+
+test "RFC 9679 COSE Key Thumbprint official §5.4 vector and metadata invariance" {
+    // Official RFC 9679 §5.4 EC2 P-256 key example
+    let ec2_pub: CoseKey = CoseKey.new_ec2_public(
+        .P256,
+        hex_to_vec("65eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d")?,
+        hex_to_vec("1e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c")?,
+    )
+    let tp: [u8; 32] = ec2_pub.thumbprint_sha256()?
+    assert vec_to_hex(tp[0..32]) == "496bd8afadf307e5b08c64b0421bf9dc01528a344a43bda88fadd1669da253ec"
+    assert ec2_pub.thumbprint_uri_sha256()? == "urn:ietf:params:oauth:ckt:sha-256:SWvYr63zB-WwjGSwQhv53AFSijRKQ72oj63RZp2iU-w"
+
+    // Adding private d, kid, alg, key_ops, base_iv, and custom params MUST yield identical thumbprint!
+    let ec2_full: CoseKey = CoseKey.new_ec2_private(
+        .P256,
+        hex_to_vec("65eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d")?,
+        hex_to_vec("1e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c")?,
+        hex_to_vec("aff907c99f9ad3aae6c4cdf21122bce2bd68b5283e6907154ad911840fa208cf")?,
+    )
+        .with_key_id(std.bytes.of_str("meriadoc.brandybuck@buckland.example"))
+        .with_alg(.ES256)
+        .with_key_op(.Sign)
+        .with_base_iv([1u8, 2u8, 3u8])
+        .with_text_param("extra", cbor.Value.Unsigned { v: 99u64 })
+    let tp_full: [u8; 32] = ec2_full.thumbprint_sha256()?
+    assert std.bytes.eq(tp_full[0..32], tp[0..32])
+
+    // OKP Ed25519 thumbprint (RFC 8032 TV1 public key)
+    let pk_vec: Vec<u8> = hex_to_vec("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+    let okp: CoseKey = CoseKey.new_ed25519_public(slice_to_array32(pk_vec.view_of())?)
+    let okp_tp: [u8; 32] = okp.thumbprint_sha256()?
+    assert vec_to_hex(okp_tp[0..32]) == "866eefbd6718c8846cd7ddfe43fc74ab1daac4538ff8514ea2ec2d410a415743"
+
+    // RSA & Symmetric thumbprints succeed and ignore optional metadata
+    let rsa1: CoseKey = CoseKey.new_rsa_public([0x01u8, 0x02u8, 0x03u8], [0x01u8, 0x00u8, 0x01u8])
+    let rsa2: CoseKey = rsa1.clone().with_key_id(std.bytes.of_str("rsa-1")).with_alg(.RS256)
+    assert std.bytes.eq(rsa1.thumbprint_sha256()?[0..32], rsa2.thumbprint_sha256()?[0..32])
+
+    let sym_raw: [u8; 16] = [0xaau8; 16]
+    let sym1: CoseKey = CoseKey.new_symmetric(copy_slice_to_vec(sym_raw[0..16]))
+    let sym2: CoseKey = sym1.clone().with_key_id(std.bytes.of_str("sym-1")).with_alg(.HMAC_256_256)
+    assert std.bytes.eq(sym1.thumbprint_sha256()?[0..32], sym2.thumbprint_sha256()?[0..32])
+
+    // Compressed EC2 key (y: bool) MUST fail RFC 9679 thumbprint (uncompressed bstr y required)
+    let comp_ec2: CoseKey = CoseKey.new_ec2_public_y_sign(.P256, [1u8, 2u8, 3u8, 4u8], false)
+    let tp_res: Result<[u8; 32], CoseError> = try comp_ec2.thumbprint_sha256()
+    assert tp_res.err() == .Some(.ThumbprintError)
+}
+
+test "CoseKey malformed inputs rejected" {
+    let bad_keys: [str; 9] = [
+        "820101",                 // array instead of map
+        "a1024101",               // missing mandatory kty
+        "a201110243010203",       // unregistered kty 17
+        "a201010240",             // empty kid
+        "a201010480",             // empty key_ops
+        "a2010104820303",         // duplicate key_ops [3, 3]
+        "a201010540",             // empty base_iv
+        "a301011866186718661847", // duplicate map key 0x66
+        "a301010241010101",       // duplicate kty key 1
+    ]
+    for hex in bad_keys {
+        let res: Result<CoseKey, CoseError> = try CoseKey.decode_cbor(hex_to_vec(hex)?.view_of())
+        assert res.is_err()
+    }
+}

@@ -1,0 +1,542 @@
+/// `COSE_Mac0` (Tag 17), `COSE_Mac` (Tag 97), and `MAC_structure` (RFC 9052 §6),
+/// with built-in constant-time HMAC-SHA-256 (`HMAC_256_256`, `HMAC_256_64`),
+/// HMAC-SHA-384 (`HMAC_384_384`), and HMAC-SHA-512 (`HMAC_512_512`), plus pluggable callbacks.
+namespace cose
+
+// ---------------------------------------------------------------------------
+// MAC_structure (RFC 9052 §6.3) & Built-in Constant-Time HMAC
+// ---------------------------------------------------------------------------
+
+/// MAC context string identifying the enclosing COSE MAC structure (RFC 9052 §6.3).
+@derive(Copy, Eq, Show)
+pub enum MacContext {
+    /// `"MAC"` — used by `COSE_Mac` (multi-recipient).
+    CoseMac,
+    /// `"MAC0"` — used by `COSE_Mac0` (implicit key / no recipients).
+    CoseMac0,
+}
+
+/// Context text string per RFC 9052 §6.3.
+@inline
+pub fn MacContext.as_str(c: MacContext) -> str {
+    match c {
+        .CoseMac => "MAC",
+        .CoseMac0 => "MAC0",
+    }
+}
+
+/// Build the CBOR-encoded `MAC_structure` to-be-MACed (TBM) byte string (RFC 9052 §6.3).
+///
+/// ```cddl
+/// MAC_structure = [
+///     context : "MAC" / "MAC0",
+///     protected : empty_or_serialized_map,
+///     external_aad : bstr,
+///     payload : bstr
+/// ]
+/// ```
+pub fn mac_structure_data(
+    context: MacContext,
+    protected: ProtectedHeader,
+    external_aad: [u8],
+    payload: [u8],
+) -> Vec<u8> fails { CoseError } {
+    let prot_raw: Vec<u8> = protected.raw_bytes()?
+    let enc: cbor.Encoder = cbor.Encoder.with_capacity(
+        24u64 + prot_raw.len() + external_aad.len() + payload.len(),
+    )
+    enc.array(4u64)
+    enc.text(context.as_str())
+    enc.bytes(prot_raw.view_of())
+    enc.bytes(external_aad)
+    enc.bytes(payload)
+    enc.finish()
+}
+
+/// Compute an RFC 9053 §3.1 HMAC tag for `alg` over `tbm` using `key`.
+pub fn compute_hmac_tag(alg: Algorithm, key: [u8], tbm: [u8]) -> Vec<u8> fails { CoseError } {
+    match alg {
+        .HMAC_256_64 => {
+            let full: [u8; 32] = std.crypto.hmac_sha256(key, tbm)
+            let out: Vec<u8> = copy_slice_to_vec(full[0..8])
+            std.mem.volatile_zero(mut full)
+            out
+        },
+        .HMAC_256_256 => {
+            let full: [u8; 32] = std.crypto.hmac_sha256(key, tbm)
+            let out: Vec<u8> = copy_slice_to_vec(full[0..32])
+            std.mem.volatile_zero(mut full)
+            out
+        },
+        .HMAC_384_384 => {
+            let full: [u8; 48] = std.crypto.hmac_sha384(key, tbm)
+            let out: Vec<u8> = copy_slice_to_vec(full[0..48])
+            std.mem.volatile_zero(mut full)
+            out
+        },
+        .HMAC_512_512 => {
+            let full: [u8; 64] = std.crypto.hmac_sha512(key, tbm)
+            let out: Vec<u8> = copy_slice_to_vec(full[0..64])
+            std.mem.volatile_zero(mut full)
+            out
+        },
+        _ => fail CoseError.UnsupportedAlgorithm,
+    }
+}
+
+/// Verify an RFC 9053 §3.1 HMAC tag in constant time.
+pub fn verify_hmac_tag(alg: Algorithm, key: [u8], tbm: [u8], tag: [u8]) fails { CoseError } {
+    match alg {
+        .HMAC_256_64 => {
+            if tag.len() != 8u64 {
+                fail CoseError.MacVerificationFailed
+            }
+            let full: [u8; 32] = std.crypto.hmac_sha256(key, tbm)
+            let ok: bool = std.crypto.ct_eq_fixed(full[0..8], tag)
+            std.mem.volatile_zero(mut full)
+            if !ok {
+                fail CoseError.MacVerificationFailed
+            }
+        },
+        .HMAC_256_256 => {
+            if !std.crypto.hmac_sha256_verify(key, tbm, tag) {
+                fail CoseError.MacVerificationFailed
+            }
+        },
+        .HMAC_384_384 => {
+            if !std.crypto.hmac_sha384_verify(key, tbm, tag) {
+                fail CoseError.MacVerificationFailed
+            }
+        },
+        .HMAC_512_512 => {
+            if !std.crypto.hmac_sha512_verify(key, tbm, tag) {
+                fail CoseError.MacVerificationFailed
+            }
+        },
+        _ => fail CoseError.UnsupportedAlgorithm,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoseMac0 — MAC Message Without Recipients (RFC 9052 §6.2, Tag 17)
+// ---------------------------------------------------------------------------
+
+/// MACed COSE message with implicit key (`COSE_Mac0`, CBOR Tag 17).
+///
+/// ```cddl
+/// COSE_Mac0 = [
+///     protected : empty_or_serialized_map,
+///     unprotected : header_map,
+///     payload : bstr / nil,
+///     tag : bstr
+/// ]
+/// ```
+@derive(Eq)
+pub struct CoseMac0 {
+    /// Protected headers.
+    pub protected: ProtectedHeader = ProtectedHeader.empty(),
+    /// Unprotected headers.
+    pub unprotected: Header = Header.new(),
+    /// Embedded payload (`Some`) or detached payload (`None` -> `null`).
+    pub payload: Option<Vec<u8>> = .None,
+    /// Authentication tag bytes.
+    pub tag: Vec<u8> = [],
+}
+
+/// Construct an empty [[CoseMac0]].
+pub fn CoseMac0.new() -> CoseMac0 {
+    CoseMac0 {}
+}
+
+/// Validate header buckets and critical headers.
+pub fn CoseMac0.validate_headers(m: CoseMac0, understood_crit: [Label]) fails { CoseError } {
+    validate_headers(m.protected, m.unprotected, understood_crit)?
+}
+
+/// Decode a [[CoseMac0]] from an untagged `cbor.Value` (4-element array).
+pub fn CoseMac0.from_cbor_value(v: cbor.Value) -> CoseMac0 fails { CoseError } {
+    let .Array { items } = v else { fail CoseError.UnexpectedType }
+    if items.len() != 4u64 {
+        fail CoseError.UnexpectedType
+    }
+    let protected: ProtectedHeader = ProtectedHeader.from_cbor_bstr(items[0])?
+    let unprotected: Header = Header.from_cbor_value(items[1])?
+    validate_header_buckets(protected, unprotected)?
+    let payload: Option<Vec<u8>> = match items[2] {
+        .Bytes { v: bs } => .Some(bs.clone()),
+        .Null => .None,
+        _ => fail CoseError.UnexpectedType,
+    }
+    let .Bytes { v: tag } = items[3] else { fail CoseError.UnexpectedType }
+    CoseMac0 { protected, unprotected, payload, tag: tag.clone() }
+}
+
+/// Convert `m` into an untagged 4-element `cbor.Value` array.
+pub fn CoseMac0.to_cbor_value(m: CoseMac0) -> cbor.Value fails { CoseError } {
+    validate_header_buckets(m.protected, m.unprotected)?
+    let payload_val: cbor.Value = match m.payload {
+        .Some(bs) => cbor.Value.Bytes { v: bs.clone() },
+        .None => cbor.Value.Null,
+    }
+    let items: Vec<cbor.Value> = [
+        m.protected.to_cbor_bstr()?,
+        m.unprotected.to_cbor_value()?,
+        move payload_val,
+        cbor.Value.Bytes { v: m.tag.clone() },
+    ]
+    cbor.Value.Array { items }
+}
+
+/// Encode `m` as an untagged `COSE_Mac0` CBOR array.
+pub fn CoseMac0.encode_untagged(m: CoseMac0) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = m.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Encode `m` as a CBOR Tag 17 (`COSE_Mac0`) message.
+pub fn CoseMac0.encode_tagged(m: CoseMac0) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = cbor.Value.tagged(TAG_COSE_MAC0, m.to_cbor_value()?)
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode an untagged `COSE_Mac0` CBOR array.
+pub fn CoseMac0.decode_untagged(data: [u8]) -> CoseMac0 fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseMac0.from_cbor_value(val)?
+}
+
+/// Decode a CBOR Tag 17 `COSE_Mac0` message.
+pub fn CoseMac0.decode_tagged(data: [u8]) -> CoseMac0 fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    let .Tag { tag, value } = val else { fail CoseError.MissingTag { expected: TAG_COSE_MAC0 } }
+    if tag != TAG_COSE_MAC0 {
+        fail CoseError.UnexpectedTag { expected: TAG_COSE_MAC0, found: tag }
+    }
+    CoseMac0.from_cbor_value(value.view())?
+}
+
+/// Decode either a Tag 17 `COSE_Mac0` or an untagged `COSE_Mac0` array.
+pub fn CoseMac0.decode_auto(data: [u8]) -> CoseMac0 fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    match val {
+        .Tag { tag, value } => {
+            if tag != TAG_COSE_MAC0 {
+                fail CoseError.UnexpectedTag { expected: TAG_COSE_MAC0, found: tag }
+            }
+            CoseMac0.from_cbor_value(value.view())?
+        },
+        _ => CoseMac0.from_cbor_value(val)?,
+    }
+}
+
+/// Build the `MAC_structure` TBM bytes for `m` (fails [[CoseError.MissingPayload]] if `payload == .None`).
+pub fn CoseMac0.tbm_data(m: CoseMac0, external_aad: [u8]) -> Vec<u8> fails { CoseError } {
+    let .Some(p) = m.payload else { fail CoseError.MissingPayload }
+    mac_structure_data(.CoseMac0, m.protected, external_aad, p.view_of())?
+}
+
+/// Build the `MAC_structure` TBM bytes for a detached payload (`m.payload` must be `.None`).
+pub fn CoseMac0.tbm_detached_data(m: CoseMac0, detached_payload: [u8], external_aad: [u8]) -> Vec<u8> fails { CoseError } {
+    if m.payload is .Some(_) {
+        fail CoseError.MissingPayload
+    }
+    mac_structure_data(.CoseMac0, m.protected, external_aad, detached_payload)?
+}
+
+/// Create a `COSE_Mac0` message using a built-in HMAC algorithm (`HMAC_256_64`, `HMAC_256_256`, `HMAC_384_384`, `HMAC_512_512`).
+pub fn CoseMac0.create_hmac(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Vec<u8>,
+    external_aad: [u8],
+    alg: Algorithm,
+    key: [u8],
+) -> CoseMac0 fails { CoseError } {
+    if protected.alg is .None && unprotected.alg is .None {
+        protected.alg = .Some(alg)
+    }
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    let msg: CoseMac0 = CoseMac0 { protected: move prot, unprotected, payload: .Some(move payload), tag: [] }
+    let tbm: Vec<u8> = msg.tbm_data(external_aad)?
+    msg.tag = compute_hmac_tag(alg, key, tbm.view_of())?
+    msg
+}
+
+/// Create a `COSE_Mac0` message using a symmetric [[CoseKey]].
+pub fn CoseMac0.create_hmac_with_key(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Vec<u8>,
+    external_aad: [u8],
+    alg: Algorithm,
+    key: CoseKey,
+) -> CoseMac0 fails { CoseError } {
+    let raw_key: Vec<u8> = key.symmetric_key()?
+    CoseMac0.create_hmac(move protected, move unprotected, move payload, external_aad, alg, raw_key.view_of())?
+}
+
+/// Verify `m`'s HMAC tag in constant time using an explicit algorithm `alg`.
+pub fn CoseMac0.verify_hmac_with_alg(m: CoseMac0, external_aad: [u8], alg: Algorithm, key: [u8]) fails { CoseError } {
+    validate_header_buckets(m.protected, m.unprotected)?
+    let tbm: Vec<u8> = m.tbm_data(external_aad)?
+    verify_hmac_tag(alg, key, tbm.view_of(), m.tag.view_of())?
+}
+
+/// Verify `m`'s HMAC tag in constant time using the algorithm declared in `m`'s headers.
+pub fn CoseMac0.verify_hmac(m: CoseMac0, external_aad: [u8], key: [u8]) fails { CoseError } {
+    let .Some(alg) = effective_algorithm(m.protected, m.unprotected) else {
+        fail CoseError.UnsupportedAlgorithm
+    }
+    m.verify_hmac_with_alg(external_aad, alg, key)?
+}
+
+/// Verify `m`'s HMAC tag in constant time using a symmetric [[CoseKey]].
+pub fn CoseMac0.verify_hmac_with_key(m: CoseMac0, external_aad: [u8], key: CoseKey) fails { CoseError } {
+    let raw_key: Vec<u8> = key.symmetric_key()?
+    m.verify_hmac(external_aad, raw_key.view_of())?
+}
+
+/// Create a `COSE_Mac0` message using a pluggable `mac_fn(tbm) -> Vec<u8>` callback.
+pub fn CoseMac0.create_with(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Vec<u8>,
+    external_aad: [u8],
+    mac_fn: ([u8]) -> Vec<u8> fails E,
+) -> CoseMac0 fails { CoseError, E } {
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    let msg: CoseMac0 = CoseMac0 { protected: move prot, unprotected, payload: .Some(move payload), tag: [] }
+    let tbm: Vec<u8> = msg.tbm_data(external_aad)?
+    msg.tag = mac_fn(tbm.view_of())?
+    msg
+}
+
+/// Verify `m` using a pluggable `verifier(tag, tbm) -> bool` callback.
+pub fn CoseMac0.verify_with(
+    m: CoseMac0,
+    external_aad: [u8],
+    verifier: ([u8], [u8]) -> bool fails E,
+) fails { CoseError, E } {
+    validate_header_buckets(m.protected, m.unprotected)?
+    let tbm: Vec<u8> = m.tbm_data(external_aad)?
+    if !verifier(m.tag.view_of(), tbm.view_of())? {
+        fail CoseError.MacVerificationFailed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoseMac — MAC Message With Recipients (RFC 9052 §6.1, Tag 97)
+// ---------------------------------------------------------------------------
+
+/// Multi-recipient MACed COSE message (`COSE_Mac`, CBOR Tag 97).
+///
+/// ```cddl
+/// COSE_Mac = [
+///     protected : empty_or_serialized_map,
+///     unprotected : header_map,
+///     payload : bstr / nil,
+///     tag : bstr,
+///     recipients : [+ COSE_recipient]
+/// ]
+/// ```
+@derive(Eq)
+pub struct CoseMac {
+    /// Protected headers.
+    pub protected: ProtectedHeader = ProtectedHeader.empty(),
+    /// Unprotected headers.
+    pub unprotected: Header = Header.new(),
+    /// Embedded payload (`Some`) or detached payload (`None` -> `null`).
+    pub payload: Option<Vec<u8>> = .None,
+    /// Authentication tag bytes.
+    pub tag: Vec<u8> = [],
+    /// Key-distribution recipient structures.
+    pub recipients: Vec<CoseRecipient> = [],
+}
+
+/// Construct an empty [[CoseMac]].
+pub fn CoseMac.new() -> CoseMac {
+    CoseMac {}
+}
+
+/// Validate header buckets and critical headers.
+pub fn CoseMac.validate_headers(m: CoseMac, understood_crit: [Label]) fails { CoseError } {
+    validate_headers(m.protected, m.unprotected, understood_crit)?
+}
+
+/// Decode a [[CoseMac]] from an untagged `cbor.Value` (5-element array).
+pub fn CoseMac.from_cbor_value(v: cbor.Value) -> CoseMac fails { CoseError } {
+    let .Array { items } = v else { fail CoseError.UnexpectedType }
+    if items.len() != 5u64 {
+        fail CoseError.UnexpectedType
+    }
+    let protected: ProtectedHeader = ProtectedHeader.from_cbor_bstr(items[0])?
+    let unprotected: Header = Header.from_cbor_value(items[1])?
+    validate_header_buckets(protected, unprotected)?
+    let payload: Option<Vec<u8>> = match items[2] {
+        .Bytes { v: bs } => .Some(bs.clone()),
+        .Null => .None,
+        _ => fail CoseError.UnexpectedType,
+    }
+    let .Bytes { v: tag } = items[3] else { fail CoseError.UnexpectedType }
+    let .Array { items: rec_items } = items[4] else { fail CoseError.UnexpectedType }
+    let recipients: Vec<CoseRecipient> = Vec.with_capacity<CoseRecipient>(rec_items.len())
+    for i in 0u64..rec_items.len() {
+        recipients.push(CoseRecipient.from_cbor_value(rec_items[i])?)
+    }
+    CoseMac { protected, unprotected, payload, tag: tag.clone(), recipients }
+}
+
+/// Convert `m` into an untagged 5-element `cbor.Value` array.
+pub fn CoseMac.to_cbor_value(m: CoseMac) -> cbor.Value fails { CoseError } {
+    validate_header_buckets(m.protected, m.unprotected)?
+    let payload_val: cbor.Value = match m.payload {
+        .Some(bs) => cbor.Value.Bytes { v: bs.clone() },
+        .None => cbor.Value.Null,
+    }
+    let rec_vals: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(m.recipients.len())
+    for i in 0u64..m.recipients.len() {
+        rec_vals.push(m.recipients[i].to_cbor_value()?)
+    }
+    let items: Vec<cbor.Value> = [
+        m.protected.to_cbor_bstr()?,
+        m.unprotected.to_cbor_value()?,
+        move payload_val,
+        cbor.Value.Bytes { v: m.tag.clone() },
+        cbor.Value.Array { items: move rec_vals },
+    ]
+    cbor.Value.Array { items }
+}
+
+/// Encode `m` as an untagged `COSE_Mac` CBOR array.
+pub fn CoseMac.encode_untagged(m: CoseMac) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = m.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Encode `m` as a CBOR Tag 97 (`COSE_Mac`) message.
+pub fn CoseMac.encode_tagged(m: CoseMac) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = cbor.Value.tagged(TAG_COSE_MAC, m.to_cbor_value()?)
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode an untagged `COSE_Mac` CBOR array.
+pub fn CoseMac.decode_untagged(data: [u8]) -> CoseMac fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseMac.from_cbor_value(val)?
+}
+
+/// Decode a CBOR Tag 97 `COSE_Mac` message.
+pub fn CoseMac.decode_tagged(data: [u8]) -> CoseMac fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    let .Tag { tag, value } = val else { fail CoseError.MissingTag { expected: TAG_COSE_MAC } }
+    if tag != TAG_COSE_MAC {
+        fail CoseError.UnexpectedTag { expected: TAG_COSE_MAC, found: tag }
+    }
+    CoseMac.from_cbor_value(value.view())?
+}
+
+/// Decode either a Tag 97 `COSE_Mac` or an untagged `COSE_Mac` array.
+pub fn CoseMac.decode_auto(data: [u8]) -> CoseMac fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    match val {
+        .Tag { tag, value } => {
+            if tag != TAG_COSE_MAC {
+                fail CoseError.UnexpectedTag { expected: TAG_COSE_MAC, found: tag }
+            }
+            CoseMac.from_cbor_value(value.view())?
+        },
+        _ => CoseMac.from_cbor_value(val)?,
+    }
+}
+
+/// Build the `MAC_structure` TBM bytes for `m` (`["MAC", protected, external_aad, payload]`).
+pub fn CoseMac.tbm_data(m: CoseMac, external_aad: [u8]) -> Vec<u8> fails { CoseError } {
+    let .Some(p) = m.payload else { fail CoseError.MissingPayload }
+    mac_structure_data(.CoseMac, m.protected, external_aad, p.view_of())?
+}
+
+/// Create a `COSE_Mac` message using a built-in HMAC algorithm and recipient list.
+pub fn CoseMac.create_hmac(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Vec<u8>,
+    move recipients: Vec<CoseRecipient>,
+    external_aad: [u8],
+    alg: Algorithm,
+    key: [u8],
+) -> CoseMac fails { CoseError } {
+    if protected.alg is .None && unprotected.alg is .None {
+        protected.alg = .Some(alg)
+    }
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    let msg: CoseMac = CoseMac {
+        protected: move prot,
+        unprotected,
+        payload: .Some(move payload),
+        tag: [],
+        recipients,
+    }
+    let tbm: Vec<u8> = msg.tbm_data(external_aad)?
+    msg.tag = compute_hmac_tag(alg, key, tbm.view_of())?
+    msg
+}
+
+/// Verify `m`'s HMAC tag in constant time using an explicit algorithm `alg`.
+pub fn CoseMac.verify_hmac_with_alg(m: CoseMac, external_aad: [u8], alg: Algorithm, key: [u8]) fails { CoseError } {
+    validate_header_buckets(m.protected, m.unprotected)?
+    let tbm: Vec<u8> = m.tbm_data(external_aad)?
+    verify_hmac_tag(alg, key, tbm.view_of(), m.tag.view_of())?
+}
+
+/// Verify `m`'s HMAC tag in constant time using the algorithm declared in `m`'s headers.
+pub fn CoseMac.verify_hmac(m: CoseMac, external_aad: [u8], key: [u8]) fails { CoseError } {
+    let .Some(alg) = effective_algorithm(m.protected, m.unprotected) else {
+        fail CoseError.UnsupportedAlgorithm
+    }
+    m.verify_hmac_with_alg(external_aad, alg, key)?
+}
+
+/// Create a `COSE_Mac` message using a pluggable `mac_fn(tbm) -> Vec<u8>` callback.
+pub fn CoseMac.create_with(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Vec<u8>,
+    move recipients: Vec<CoseRecipient>,
+    external_aad: [u8],
+    mac_fn: ([u8]) -> Vec<u8> fails E,
+) -> CoseMac fails { CoseError, E } {
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    let msg: CoseMac = CoseMac {
+        protected: move prot,
+        unprotected,
+        payload: .Some(move payload),
+        tag: [],
+        recipients,
+    }
+    let tbm: Vec<u8> = msg.tbm_data(external_aad)?
+    msg.tag = mac_fn(tbm.view_of())?
+    msg
+}
+
+/// Verify `m` using a pluggable `verifier(tag, tbm) -> bool` callback.
+pub fn CoseMac.verify_with(
+    m: CoseMac,
+    external_aad: [u8],
+    verifier: ([u8], [u8]) -> bool fails E,
+) fails { CoseError, E } {
+    validate_header_buckets(m.protected, m.unprotected)?
+    let tbm: Vec<u8> = m.tbm_data(external_aad)?
+    if !verifier(m.tag.view_of(), tbm.view_of())? {
+        fail CoseError.MacVerificationFailed
+    }
+}

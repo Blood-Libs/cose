@@ -1,0 +1,434 @@
+/// Deep conformance tests for `COSE_Sign1` (Tag 18), `COSE_Sign` (Tag 98),
+/// `COSE_Mac0` (Tag 17), `COSE_Mac` (Tag 97), `COSE_Encrypt0` (Tag 16), `COSE_Encrypt` (Tag 96),
+/// RFC 8152 / RFC 9052 wire vectors, real Ed25519 / HMAC / AES-GCM / ChaCha20-Poly1305 crypto,
+/// verbatim non-canonical protected headers, and tamper/error rejections.
+namespace cose
+
+test "RFC 8152 C.2 COSE_Sign1 wire vector decode/encode" {
+    let expected: str = "d28443a10126a10442313154546869732069732074686520636f6e74656e742e58408eb33e4ca31d1c465ab05aac34cc6b23d58fef5c083106c4d25a91aef0b0117e2af9a291aa32e14ab834dc56ed2a223444547e01f11d3b0916e5a4c345cacb36"
+    let decoded: CoseSign1 = CoseSign1.decode_tagged(hex_to_vec(expected)?.view_of())?
+    assert decoded.protected.header.alg == .Some(.ES256)
+    assert std.bytes.eq(decoded.unprotected.key_id.view_of(), std.bytes.of_str("11").view_of())
+    assert decoded.payload == .Some(std.bytes.of_str("This is the content."))
+    assert decoded.signature.len() == 64u64
+    assert vec_to_hex(decoded.encode_tagged()?.view_of()) == expected
+
+    // Wrong tag rejected (using Tag 17 CoseMac0 on CoseSign1.decode_tagged and decode_auto)
+    let wrong_tag_hex: str = "d18443a10126a10442313154546869732069732074686520636f6e74656e742e40"
+    let tag_res: Result<CoseSign1, CoseError> = try CoseSign1.decode_tagged(hex_to_vec(wrong_tag_hex)?.view_of())
+    assert tag_res.err() == .Some(.UnexpectedTag { expected: 18u64, found: 17u64 })
+    let auto_res: Result<CoseSign1, CoseError> = try CoseSign1.decode_auto(hex_to_vec(wrong_tag_hex)?.view_of())
+    assert auto_res.err() == .Some(.UnexpectedTag { expected: 18u64, found: 17u64 })
+}
+
+test "COSE_Sign1 real Ed25519 (EdDSA) sign, OpenSSL cross-checked vector, and tamper rejections" {
+    let seed: [u8; 32] = slice_to_array32(
+        hex_to_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?.view_of(),
+    )?
+    let priv_key: CoseKey = CoseKey.new_ed25519_private(seed)
+    let pub_key: CoseKey = CoseKey.new_ed25519_public(priv_key.ed25519_public_key()?)
+    let empty_aad: [u8; 0] = []
+
+    let msg: CoseSign1 = CoseSign1.sign_ed25519_with_key(
+        Header.new().with_alg(.EdDSA),
+        Header.new().with_key_id(std.bytes.of_str("11")),
+        .Some(std.bytes.of_str("This is the content.")),
+        empty_aad,
+        priv_key,
+    )?
+    // Cross-verified against Node/OpenSSL RFC 8032 Ed25519 over Sig_structure:
+    assert vec_to_hex(msg.tbs_data(empty_aad)?.view_of()) ==
+        "846a5369676e61747572653143a101274054546869732069732074686520636f6e74656e742e"
+    assert vec_to_hex(msg.signature.view_of()) ==
+        "6354488f9f290e36cd80e23762e664a5cb03e4267c66a8cffaef7c66d89a40bf2cbb8222432a08e5ee410d8b540c6931d26fb6af673f7e2100655d8bae765c04"
+
+    // Encode tagged (Tag 18) -> decode -> verify
+    let wire: Vec<u8> = msg.encode_tagged()?
+    let parsed: CoseSign1 = CoseSign1.decode_tagged(wire.view_of())?
+    parsed.verify_ed25519_with_key(empty_aad, pub_key)?
+
+    // Modifying unprotected header keeps signature VALID (RFC 9052 §3)
+    parsed.unprotected.content_type = .Some(.Text("text/plain"))
+    parsed.verify_ed25519_with_key(empty_aad, pub_key)?
+
+    // Tampering AAD fails
+    let aad_res: Result<(), CoseError> = try parsed.verify_ed25519_with_key(std.bytes.of_str("wrong aad").view_of(), pub_key)
+    assert aad_res.err() == .Some(.SignatureVerificationFailed)
+
+    // Tampering payload fails
+    let tampered_payload: CoseSign1 = parsed.clone()
+    tampered_payload.payload = .Some(std.bytes.of_str("This is NOT content."))
+    let pay_res: Result<(), CoseError> = try tampered_payload.verify_ed25519_with_key(empty_aad, pub_key)
+    assert pay_res.err() == .Some(.SignatureVerificationFailed)
+
+    // Tampering signature byte fails
+    let tampered_sig: CoseSign1 = parsed.clone()
+    tampered_sig.signature[0] = tampered_sig.signature[0] ^ 0x01u8
+    let sig_res: Result<(), CoseError> = try tampered_sig.verify_ed25519_with_key(empty_aad, pub_key)
+    assert sig_res.err() == .Some(.SignatureVerificationFailed)
+
+    // Tampering protected header fails
+    let tampered_prot: CoseSign1 = parsed.clone()
+    tampered_prot.protected.clear_original_data()
+    tampered_prot.protected.header.content_type = .Some(.Text("text/plain"))
+    tampered_prot.unprotected.content_type = .None
+    let prot_res: Result<(), CoseError> = try tampered_prot.verify_ed25519_with_key(empty_aad, pub_key)
+    assert prot_res.err() == .Some(.SignatureVerificationFailed)
+}
+
+test "COSE_Sign1 verbatim non-canonical protected header and detached payload" {
+    let seed: [u8; 32] = [0x42u8; 32]
+    let pk: [u8; 32] = std.crypto.ed25519_public(seed)
+    let aad: Vec<u8> = std.bytes.of_str("ext-aad")
+    let payload: Vec<u8> = std.bytes.of_str("hello non-canonical")
+
+    // Unsorted protected header {4: h'3131', 1: -8} (non-canonical key order)
+    let raw_prot: Vec<u8> = hex_to_vec("a2044231310127")?
+    let prot: ProtectedHeader = ProtectedHeader.from_bytes(raw_prot.view_of())?
+    let msg: CoseSign1 = CoseSign1 {
+        protected: move prot,
+        unprotected: Header.new(),
+        payload: .Some(payload.clone()),
+        signature: [],
+    }
+    let tbs: Vec<u8> = msg.tbs_data(aad.view_of())?
+    let raw_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, tbs.view_of())
+    msg.signature = copy_slice_to_vec(raw_sig[0..64])
+
+    // Round-trip over wire: verbatim non-canonical bytes stay intact so verification PASSES
+    let wire: Vec<u8> = msg.encode_untagged()?
+    let decoded: CoseSign1 = CoseSign1.decode_auto(wire.view_of())?
+    decoded.verify_ed25519(aad.view_of(), pk)?
+
+    // Re-encoding canonically (dropping original_data) breaks signature verification!
+    decoded.protected.clear_original_data()
+    let reenc_res: Result<(), CoseError> = try decoded.verify_ed25519(aad.view_of(), pk)
+    assert reenc_res.err() == .Some(.SignatureVerificationFailed)
+
+    // Detached payload Ed25519 sign & verify
+    let detached: CoseSign1 = CoseSign1.sign_ed25519_detached(
+        Header.new().with_alg(.EdDSA),
+        Header.new(),
+        payload.view_of(),
+        aad.view_of(),
+        seed,
+    )?
+    assert detached.payload is .None
+    let det_wire: Vec<u8> = detached.encode_tagged()?
+    let det_dec: CoseSign1 = CoseSign1.decode_tagged(det_wire.view_of())?
+    det_dec.verify_ed25519_detached(payload.view_of(), aad.view_of(), pk)?
+    let wrong_det: Result<(), CoseError> = try det_dec.verify_ed25519_detached(
+        std.bytes.of_str("other").view_of(),
+        aad.view_of(),
+        pk,
+    )
+    assert wrong_det.err() == .Some(.SignatureVerificationFailed)
+}
+
+test "COSE_Sign (Tag 98) multi-signature Ed25519 and pluggable callbacks" {
+    let seed1: [u8; 32] = [0x11u8; 32]
+    let seed2: [u8; 32] = [0x22u8; 32]
+    let pk1: [u8; 32] = std.crypto.ed25519_public(seed1)
+    let pk2: [u8; 32] = std.crypto.ed25519_public(seed2)
+    let aad: Vec<u8> = std.bytes.of_str("multi-sig-aad")
+
+    let multi: CoseSign = CoseSign {
+        protected: ProtectedHeader.from_header(Header.new().with_content_type(.Text("application/cbor"))),
+        unprotected: Header.new(),
+        payload: .Some(std.bytes.of_str("multi-signer payload")),
+        signatures: [],
+    }
+    multi.add_signature_ed25519(
+        Header.new().with_alg(.EdDSA),
+        Header.new().with_key_id(std.bytes.of_str("signer-1")),
+        aad.view_of(),
+        seed1,
+    )?
+    multi.add_signature_ed25519(
+        Header.new().with_alg(.EdDSA),
+        Header.new().with_key_id(std.bytes.of_str("signer-2")),
+        aad.view_of(),
+        seed2,
+    )?
+
+    let wire: Vec<u8> = multi.encode_tagged()?
+    // Starts with Tag 98 (0xd8 0x62)
+    assert wire[0] == 0xd8u8 && wire[1] == 0x62u8
+    let dec: CoseSign = CoseSign.decode_tagged(wire.view_of())?
+    assert dec.signatures.len() == 2u64
+    dec.verify_signature_ed25519(0u64, aad.view_of(), pk1)?
+    dec.verify_signature_ed25519(1u64, aad.view_of(), pk2)?
+
+    // Cross-verifying signer 0 with signer 2's key fails
+    let cross_res: Result<(), CoseError> = try dec.verify_signature_ed25519(0u64, aad.view_of(), pk2)
+    assert cross_res.err() == .Some(.SignatureVerificationFailed)
+
+    // Out-of-bounds signature index fails
+    let idx_res: Result<(), CoseError> = try dec.verify_signature_ed25519(2u64, aad.view_of(), pk1)
+    assert idx_res.err() == .Some(.InvalidSignatureIndex)
+
+    // Pluggable callback sign_with / verify_with (e.g., custom ES256 / HSM)
+    let cb_msg: CoseSign1 = CoseSign1.sign_with(
+        Header.new().with_alg(.ES256),
+        Header.new(),
+        .Some(std.bytes.of_str("custom-alg")),
+        aad.view_of(),
+        { tbs =>
+            let d: [u8; 32] = std.crypto.sha256(tbs)
+            copy_slice_to_vec(d[0..32])
+        },
+    )?
+    cb_msg.verify_with(aad.view_of(), { sig, tbs =>
+        let d: [u8; 32] = std.crypto.sha256(tbs)
+        std.crypto.ct_eq(sig, d[0..32])
+    })?
+
+    // CounterSignature Sig_structure vector from google/coset
+    let cs_prot: ProtectedHeader = ProtectedHeader.from_header(
+        Header.new()
+            .with_alg(.A128GCM)
+            .with_key_id([1u8, 2u8, 3u8])
+            .with_partial_iv([4u8, 5u8, 6u8]),
+    )
+    let cs_tbs: Vec<u8> = sig_structure_data(
+        .CounterSignature,
+        cs_prot,
+        .None,
+        [0x01u8, 0x02u8],
+        [0x11u8, 0x12u8],
+    )?
+    assert vec_to_hex(cs_tbs.view_of()) ==
+        "8470436f756e7465725369676e61747572654da3010104430102030643040506420102421112"
+}
+
+test "COSE_Mac0 (Tag 17) & COSE_Mac (Tag 97): RFC 8152 wire vectors and real constant-time HMAC" {
+    // RFC 8152 §C.5 COSE_Mac0 wire vector
+    let rfc_mac0_hex: str = "d18443a1010fa054546869732069732074686520636f6e74656e742e48726043745027214f"
+    let rfc_mac0: CoseMac0 = CoseMac0.decode_tagged(hex_to_vec(rfc_mac0_hex)?.view_of())?
+    assert rfc_mac0.protected.header.alg == .Some(.AesMac256_64)
+    assert vec_to_hex(rfc_mac0.encode_tagged()?.view_of()) == rfc_mac0_hex
+
+    // RFC 8152 §C.5 COSE_Mac wire vector with Direct recipient
+    let rfc_mac_hex: str = "d8618543a1010fa054546869732069732074686520636f6e74656e742e489e1226ba1f81b848818340a20125044a6f75722d73656372657440"
+    let rfc_mac: CoseMac = CoseMac.decode_tagged(hex_to_vec(rfc_mac_hex)?.view_of())?
+    assert rfc_mac.recipients.len() == 1u64
+    assert rfc_mac.recipients[0].unprotected.alg == .Some(.Direct)
+    assert vec_to_hex(rfc_mac.encode_tagged()?.view_of()) == rfc_mac_hex
+
+    // RFC 8152 §C.5 COSE_Mac multi-recipient with embedded ephemeral EC2 P-521 COSE_Key
+    let rfc_mac_multi_hex: str = "d8618543a10105a054546869732069732074686520636f6e74656e742e5820bf48235e809b5c42e995f2b7d5fa13620e7ed834e337f6aa43df161e49e9323e828344a101381ca204581e62696c626f2e62616767696e7340686f626269746f6e2e6578616d706c6520a4010220032158420043b12669acac3fd27898ffba0bcd2e6c366d53bc4db71f909a759304acfb5e18cdc7ba0b13ff8c7636271a6924b1ac63c02688075b55ef2d613574e7dc242f79c322f55828339bc4f79984cdc6b3e6ce5f315a4c7d2b0ac466fcea69e8c07dfbca5bb1f661bc5f8e0df9e3eff58340a2012404582430313863306165352d346439622d343731622d626664362d65656633313462633730333758280b2c7cfce04e98276342d6476a7723c090dfdd15f9a518e7736549e998370695e6d6a83b4ae507bb"
+    let rfc_mac_multi: CoseMac = CoseMac.decode_tagged(hex_to_vec(rfc_mac_multi_hex)?.view_of())?
+    assert rfc_mac_multi.recipients.len() == 2u64
+    assert rfc_mac_multi.recipients[0].protected.header.alg == .Some(.EcdhEsA128KW)
+    assert rfc_mac_multi.recipients[1].unprotected.alg == .Some(.A256KW)
+    assert vec_to_hex(rfc_mac_multi.encode_tagged()?.view_of()) == rfc_mac_multi_hex
+
+    // Real HMAC_256_256 & HMAC_256_64 cross-checked against OpenSSL/Node!
+    let key: Vec<u8> = hex_to_vec("849b57219dae48de646d07dbb533566e976686457c1491be3a76dcea6c427188")?
+    let empty_aad: [u8; 0] = []
+    let mac256: CoseMac0 = CoseMac0.create_hmac(
+        Header.new().with_alg(.HMAC_256_256),
+        Header.new(),
+        std.bytes.of_str("This is the content."),
+        empty_aad,
+        .HMAC_256_256,
+        key.view_of(),
+    )?
+    assert vec_to_hex(mac256.tag.view_of()) ==
+        "a1a848d3471f9d61ee49018d244c824772f223ad4f935293f1789fc3a08d8c58"
+    let wire256: Vec<u8> = mac256.encode_tagged()?
+    let dec256: CoseMac0 = CoseMac0.decode_tagged(wire256.view_of())?
+    dec256.verify_hmac(empty_aad, key.view_of())?
+
+    // Truncated 64-bit HMAC_256_64
+    let mac64: CoseMac0 = CoseMac0.create_hmac(
+        Header.new().with_alg(.HMAC_256_64),
+        Header.new(),
+        std.bytes.of_str("This is the content."),
+        empty_aad,
+        .HMAC_256_64,
+        key.view_of(),
+    )?
+    assert mac64.tag.len() == 8u64
+    assert vec_to_hex(mac64.tag.view_of()) == "11f9e357975fb849"
+    mac64.verify_hmac(empty_aad, key.view_of())?
+
+    // HMAC_384_384 and HMAC_512_512
+    let mac384: CoseMac0 = CoseMac0.create_hmac(
+        Header.new(),
+        Header.new(),
+        std.bytes.of_str("sha384 payload"),
+        std.bytes.of_str("aad-384").view_of(),
+        .HMAC_384_384,
+        key.view_of(),
+    )?
+    assert mac384.tag.len() == 48u64
+    mac384.verify_hmac(std.bytes.of_str("aad-384").view_of(), key.view_of())?
+
+    let mac512: CoseMac0 = CoseMac0.create_hmac(
+        Header.new(),
+        Header.new(),
+        std.bytes.of_str("sha512 payload"),
+        std.bytes.of_str("aad-512").view_of(),
+        .HMAC_512_512,
+        key.view_of(),
+    )?
+    assert mac512.tag.len() == 64u64
+    mac512.verify_hmac(std.bytes.of_str("aad-512").view_of(), key.view_of())?
+
+    // Tampered tag, payload, or AAD rejected
+    let bad_tag: CoseMac0 = dec256.clone()
+    bad_tag.tag[31] = bad_tag.tag[31] ^ 0x80u8
+    let tag_res: Result<(), CoseError> = try bad_tag.verify_hmac(empty_aad, key.view_of())
+    assert tag_res.err() == .Some(.MacVerificationFailed)
+
+    let aad_res: Result<(), CoseError> = try dec256.verify_hmac(std.bytes.of_str("bad").view_of(), key.view_of())
+    assert aad_res.err() == .Some(.MacVerificationFailed)
+
+    // COSE_Mac (multi-recipient) real HMAC round-trip
+    let rec: CoseRecipient = CoseRecipient {
+        protected: ProtectedHeader.empty(),
+        unprotected: Header.new().with_alg(.Direct).with_key_id(std.bytes.of_str("our-secret")),
+        ciphertext: .Some([]),
+        recipients: [],
+    }
+    let cmac: CoseMac = CoseMac.create_hmac(
+        Header.new().with_alg(.HMAC_256_256),
+        Header.new(),
+        std.bytes.of_str("multi-recipient mac"),
+        [rec],
+        empty_aad,
+        .HMAC_256_256,
+        key.view_of(),
+    )?
+    let cmac_wire: Vec<u8> = cmac.encode_tagged()?
+    let cmac_dec: CoseMac = CoseMac.decode_tagged(cmac_wire.view_of())?
+    cmac_dec.verify_hmac(empty_aad, key.view_of())?
+}
+
+test "COSE_Encrypt0 (Tag 16) & COSE_Encrypt (Tag 96): RFC 8152 vectors and real AEAD" {
+    // RFC 8152 §C.4 COSE_Encrypt0 wire vectors (full IV and partial IV)
+    let rfc_enc0_iv: str = "d08343a1010aa1054d89f52f65a1c580933b5261a78c581c5974e1b99a3a4cc09a659aa2e9e7fff161d38ce71cb45ce460ffb569"
+    let dec_iv: CoseEncrypt0 = CoseEncrypt0.decode_tagged(hex_to_vec(rfc_enc0_iv)?.view_of())?
+    assert dec_iv.protected.header.alg == .Some(.AesCcm16_64_128)
+    assert vec_to_hex(dec_iv.unprotected.iv.view_of()) == "89f52f65a1c580933b5261a78c"
+    assert vec_to_hex(dec_iv.encode_tagged()?.view_of()) == rfc_enc0_iv
+
+    let rfc_enc0_piv: str = "d08343a1010aa1064261a7581c252a8911d465c125b6764739700f0141ed09192de139e053bd09abca"
+    let dec_piv: CoseEncrypt0 = CoseEncrypt0.decode_tagged(hex_to_vec(rfc_enc0_piv)?.view_of())?
+    assert vec_to_hex(dec_piv.unprotected.partial_iv.view_of()) == "61a7"
+    assert vec_to_hex(dec_piv.encode_tagged()?.view_of()) == rfc_enc0_piv
+
+    // Real A256GCM, A128GCM, and ChaCha20Poly1305 cross-checked against Node/OpenSSL!
+    let key256: Vec<u8> = hex_to_vec("849b57219dae48de646d07dbb533566e976686457c1491be3a76dcea6c427188")?
+    let key128: Vec<u8> = hex_to_vec("849b5786457c1491be3a76dcea6c4271")?
+    let iv12: Vec<u8> = hex_to_vec("02d1f7e6f26c43d4868d87ce")?
+    let pt: Vec<u8> = std.bytes.of_str("This is the content.")
+    let empty_aad: [u8; 0] = []
+
+    // A256GCM
+    let e256: CoseEncrypt0 = CoseEncrypt0.encrypt_aead(
+        Header.new().with_alg(.A256GCM),
+        Header.new(),
+        pt.view_of(),
+        empty_aad,
+        .A256GCM,
+        key256.view_of(),
+        iv12.view_of(),
+    )?
+    let .Some(ct256) = e256.ciphertext else { assert false; return }
+    assert vec_to_hex(ct256.view_of()) == "adcd02cc9281e101b35b7e71efe16b08a778023c96a5a2971a1622017e4c5116381289d4"
+    let e256_wire: Vec<u8> = e256.encode_tagged()?
+    let e256_dec: CoseEncrypt0 = CoseEncrypt0.decode_tagged(e256_wire.view_of())?
+    let pt256: Vec<u8> = e256_dec.decrypt_aead(empty_aad, key256.view_of())?
+    assert std.bytes.eq(pt256.view_of(), pt.view_of())
+
+    // A128GCM
+    let e128: CoseEncrypt0 = CoseEncrypt0.encrypt_aead(
+        Header.new().with_alg(.A128GCM),
+        Header.new(),
+        pt.view_of(),
+        empty_aad,
+        .A128GCM,
+        key128.view_of(),
+        iv12.view_of(),
+    )?
+    let .Some(ct128) = e128.ciphertext else { assert false; return }
+    assert vec_to_hex(ct128.view_of()) == "bc8d5ee513f90394ae5bebeac0e900cb38a8d6eb3abc917f7e8205b8a77691b736add58a"
+    let pt128: Vec<u8> = e128.decrypt_aead(empty_aad, key128.view_of())?
+    assert std.bytes.eq(pt128.view_of(), pt.view_of())
+
+    // ChaCha20Poly1305
+    let ecc: CoseEncrypt0 = CoseEncrypt0.encrypt_aead(
+        Header.new().with_alg(.ChaCha20Poly1305),
+        Header.new(),
+        pt.view_of(),
+        empty_aad,
+        .ChaCha20Poly1305,
+        key256.view_of(),
+        iv12.view_of(),
+    )?
+    let .Some(ctcc) = ecc.ciphertext else { assert false; return }
+    assert vec_to_hex(ctcc.view_of()) == "3acac41d412bbc59e66c55b14028bb82abbcf43aca512cb5ddd12739b81eff5e073907d2"
+    let ptcc: Vec<u8> = ecc.decrypt_aead(empty_aad, key256.view_of())?
+    assert std.bytes.eq(ptcc.view_of(), pt.view_of())
+
+    // Tampered ciphertext or AAD fails DecryptionFailed
+    let bad_aad_res: Result<Vec<u8>, CoseError> = try e256_dec.decrypt_aead(
+        std.bytes.of_str("tampered-aad").view_of(),
+        key256.view_of(),
+    )
+    assert bad_aad_res.err() == .Some(.DecryptionFailed)
+
+    let bad_ct: CoseEncrypt0 = e256_dec.clone()
+    if bad_ct.ciphertext is .Some(bs) {
+        let mut_bs: Vec<u8> = bs.clone()
+        mut_bs[0] = mut_bs[0] ^ 0xffu8
+        bad_ct.ciphertext = .Some(move mut_bs)
+    }
+    let ct_res: Result<Vec<u8>, CoseError> = try bad_ct.decrypt_aead(empty_aad, key256.view_of())
+    assert ct_res.err() == .Some(.DecryptionFailed)
+
+    // COSE_Encrypt (Tag 96) with nested CoseRecipient
+    let inner_rec: CoseRecipient = CoseRecipient {
+        protected: ProtectedHeader.empty(),
+        unprotected: Header.new().with_alg(.Direct).with_key_id(std.bytes.of_str("inner")),
+        ciphertext: .Some([]),
+        recipients: [],
+    }
+    let outer_rec: CoseRecipient = CoseRecipient {
+        protected: ProtectedHeader.from_header(Header.new().with_alg(.A256KW)),
+        unprotected: Header.new().with_key_id(std.bytes.of_str("outer")),
+        ciphertext: .Some([0xaa, 0xbb, 0xcc]),
+        recipients: [inner_rec],
+    }
+    let cenc: CoseEncrypt = CoseEncrypt.encrypt_aead(
+        Header.new().with_alg(.A256GCM),
+        Header.new(),
+        [outer_rec],
+        pt.view_of(),
+        std.bytes.of_str("enc-aad").view_of(),
+        .A256GCM,
+        key256.view_of(),
+        iv12.view_of(),
+    )?
+    let cenc_wire: Vec<u8> = cenc.encode_tagged()?
+    assert cenc_wire[0] == 0xd8u8 && cenc_wire[1] == 0x60u8
+    let cenc_dec: CoseEncrypt = CoseEncrypt.decode_tagged(cenc_wire.view_of())?
+    assert cenc_dec.recipients.len() == 1u64
+    assert cenc_dec.recipients[0].recipients.len() == 1u64
+    let rec_pt: Vec<u8> = cenc_dec.decrypt_aead(std.bytes.of_str("enc-aad").view_of(), key256.view_of())?
+    assert std.bytes.eq(rec_pt.view_of(), pt.view_of())
+
+    // Non-recipient context rejected on CoseRecipient.aad_data
+    let ctx_res: Result<Vec<u8>, CoseError> = try CoseRecipient.new().aad_data(.CoseEncrypt, empty_aad)
+    assert ctx_res.err() == .Some(.InvalidContext)
+}
+
+test "Duplicate header parameter between protected and unprotected rejected on decode" {
+    // COSE_Sign1 with alg (1) in BOTH protected (43 a1 01 27) and unprotected (a1 01 27)
+    let dup_wire: Vec<u8> = hex_to_vec("d28443a10127a101274040")?
+    let res: Result<CoseSign1, CoseError> = try CoseSign1.decode_tagged(dup_wire.view_of())
+    assert res.err() == .Some(.DuplicateHeaderParameter)
+    assert !CoseError.DuplicateHeaderParameter.format().is_empty()
+}

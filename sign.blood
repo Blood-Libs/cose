@@ -1,0 +1,676 @@
+/// `COSE_Sign1` (Tag 18), `COSE_Sign` (Tag 98), `COSE_Signature`, and `Sig_structure` (RFC 9052 §4),
+/// with built-in RFC 8032 Ed25519 (EdDSA) signing/verification and pluggable callbacks.
+namespace cose
+
+// ---------------------------------------------------------------------------
+// Sig_structure (RFC 9052 §4.4)
+// ---------------------------------------------------------------------------
+
+/// Signature context string identifying the enclosing COSE signature structure (RFC 9052 §4.4).
+@derive(Copy, Eq, Show)
+pub enum SignatureContext {
+    /// `"Signature"` — used by `COSE_Sign` (multi-signature).
+    CoseSignature,
+    /// `"Signature1"` — used by `COSE_Sign1` (single signature).
+    CoseSign1,
+    /// `"CounterSignature"` — used by V1 counter signatures.
+    CounterSignature,
+}
+
+/// Context text string per RFC 9052 §4.4.
+@inline
+pub fn SignatureContext.as_str(c: SignatureContext) -> str {
+    match c {
+        .CoseSignature => "Signature",
+        .CoseSign1 => "Signature1",
+        .CounterSignature => "CounterSignature",
+    }
+}
+
+/// Build the CBOR-encoded `Sig_structure` to-be-signed (TBS) byte string (RFC 9052 §4.4).
+///
+/// ```cddl
+/// Sig_structure = [
+///     context : "Signature" / "Signature1" / "CounterSignature",
+///     body_protected : empty_or_serialized_map,
+///     ? sign_protected : empty_or_serialized_map,
+///     external_aad : bstr,
+///     payload : bstr
+/// ]
+/// ```
+pub fn sig_structure_data(
+    context: SignatureContext,
+    body_protected: ProtectedHeader,
+    sign_protected: Option<ProtectedHeader>,
+    external_aad: [u8],
+    payload: [u8],
+) -> Vec<u8> fails { CoseError } {
+    let body_raw: Vec<u8> = body_protected.raw_bytes()?
+    let enc: cbor.Encoder = cbor.Encoder.with_capacity(
+        32u64 + body_raw.len() + external_aad.len() + payload.len(),
+    )
+    if sign_protected is .Some(sp) {
+        let sign_raw: Vec<u8> = sp.raw_bytes()?
+        enc.array(5u64)
+        enc.text(context.as_str())
+        enc.bytes(body_raw.view_of())
+        enc.bytes(sign_raw.view_of())
+        enc.bytes(external_aad)
+        enc.bytes(payload)
+    } else {
+        enc.array(4u64)
+        enc.text(context.as_str())
+        enc.bytes(body_raw.view_of())
+        enc.bytes(external_aad)
+        enc.bytes(payload)
+    }
+    enc.finish()
+}
+
+/// Verify that an optional algorithm header is compatible with Ed25519 (`.EdDSA` or `.Ed25519`).
+priv fn check_ed25519_alg(alg: Option<Algorithm>) fails { CoseError } {
+    if alg is .Some(a) {
+        if !(a is .EdDSA | .Ed25519) {
+            fail CoseError.UnsupportedAlgorithm
+        }
+    }
+}
+
+/// Copy a 64-byte signature array into an owned `Vec<u8>`.
+priv fn sig64_to_vec(sig: [u8; 64]) -> Vec<u8> {
+    copy_slice_to_vec(sig[0..64])
+}
+
+// ---------------------------------------------------------------------------
+// CoseSignature — Single signature element in COSE_Sign / CounterSignature
+// ---------------------------------------------------------------------------
+
+/// One signature entry inside a [[CoseSign]] or counter-signature header (`COSE_Signature`).
+@derive(Eq)
+pub struct CoseSignature {
+    /// Protected signer headers.
+    pub protected: ProtectedHeader = ProtectedHeader.empty(),
+    /// Unprotected signer headers.
+    pub unprotected: Header = Header.new(),
+    /// Raw signature bytes.
+    pub signature: Vec<u8> = [],
+}
+
+/// Construct an empty [[CoseSignature]].
+pub fn CoseSignature.new() -> CoseSignature {
+    CoseSignature {}
+}
+
+/// Decode a [[CoseSignature]] from a `cbor.Value` (3-element array).
+pub fn CoseSignature.from_cbor_value(v: cbor.Value) -> CoseSignature fails { CoseError } {
+    let .Array { items } = v else { fail CoseError.UnexpectedType }
+    if items.len() != 3u64 {
+        fail CoseError.UnexpectedType
+    }
+    let protected: ProtectedHeader = ProtectedHeader.from_cbor_bstr(items[0])?
+    let unprotected: Header = Header.from_cbor_value(items[1])?
+    validate_header_buckets(protected, unprotected)?
+    let .Bytes { v: sig } = items[2] else { fail CoseError.UnexpectedType }
+    CoseSignature { protected, unprotected, signature: sig.clone() }
+}
+
+/// Convert `sig` into a 3-element `cbor.Value` array.
+pub fn CoseSignature.to_cbor_value(sig: CoseSignature) -> cbor.Value fails { CoseError } {
+    validate_header_buckets(sig.protected, sig.unprotected)?
+    let items: Vec<cbor.Value> = [
+        sig.protected.to_cbor_bstr()?,
+        sig.unprotected.to_cbor_value()?,
+        cbor.Value.Bytes { v: sig.signature.clone() },
+    ]
+    cbor.Value.Array { items }
+}
+
+/// Encode `sig` to CBOR bytes.
+pub fn CoseSignature.encode_cbor(sig: CoseSignature) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = sig.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode a [[CoseSignature]] from CBOR bytes.
+pub fn CoseSignature.decode_cbor(data: [u8]) -> CoseSignature fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseSignature.from_cbor_value(val)?
+}
+
+// ---------------------------------------------------------------------------
+// CoseSign1 — Single-Signer Message (RFC 9052 §4.2, Tag 18)
+// ---------------------------------------------------------------------------
+
+/// Single-signer COSE message (`COSE_Sign1`, CBOR Tag 18).
+///
+/// ```cddl
+/// COSE_Sign1 = [
+///     protected : empty_or_serialized_map,
+///     unprotected : header_map,
+///     payload : bstr / nil,
+///     signature : bstr
+/// ]
+/// ```
+@derive(Eq)
+pub struct CoseSign1 {
+    /// Protected body headers (serialized as `bstr` on wire, verbatim bytes preserved).
+    pub protected: ProtectedHeader = ProtectedHeader.empty(),
+    /// Unprotected body headers.
+    pub unprotected: Header = Header.new(),
+    /// Embedded payload (`Some`) or detached payload (`None` -> `null`).
+    pub payload: Option<Vec<u8>> = .None,
+    /// Cryptographic signature bytes.
+    pub signature: Vec<u8> = [],
+}
+
+/// Construct an empty [[CoseSign1]].
+pub fn CoseSign1.new() -> CoseSign1 {
+    CoseSign1 {}
+}
+
+/// Validate header buckets (no duplicates across protected/unprotected) and critical headers.
+pub fn CoseSign1.validate_headers(s: CoseSign1, understood_crit: [Label]) fails { CoseError } {
+    validate_headers(s.protected, s.unprotected, understood_crit)?
+}
+
+/// Decode a [[CoseSign1]] from an untagged `cbor.Value` (4-element array).
+pub fn CoseSign1.from_cbor_value(v: cbor.Value) -> CoseSign1 fails { CoseError } {
+    let .Array { items } = v else { fail CoseError.UnexpectedType }
+    if items.len() != 4u64 {
+        fail CoseError.UnexpectedType
+    }
+    let protected: ProtectedHeader = ProtectedHeader.from_cbor_bstr(items[0])?
+    let unprotected: Header = Header.from_cbor_value(items[1])?
+    validate_header_buckets(protected, unprotected)?
+    let payload: Option<Vec<u8>> = match items[2] {
+        .Bytes { v: bs } => .Some(bs.clone()),
+        .Null => .None,
+        _ => fail CoseError.UnexpectedType,
+    }
+    let .Bytes { v: sig } = items[3] else { fail CoseError.UnexpectedType }
+    CoseSign1 { protected, unprotected, payload, signature: sig.clone() }
+}
+
+/// Convert `s` into an untagged 4-element `cbor.Value` array.
+pub fn CoseSign1.to_cbor_value(s: CoseSign1) -> cbor.Value fails { CoseError } {
+    validate_header_buckets(s.protected, s.unprotected)?
+    let payload_val: cbor.Value = match s.payload {
+        .Some(bs) => cbor.Value.Bytes { v: bs.clone() },
+        .None => cbor.Value.Null,
+    }
+    let items: Vec<cbor.Value> = [
+        s.protected.to_cbor_bstr()?,
+        s.unprotected.to_cbor_value()?,
+        move payload_val,
+        cbor.Value.Bytes { v: s.signature.clone() },
+    ]
+    cbor.Value.Array { items }
+}
+
+/// Encode `s` as an untagged `COSE_Sign1` CBOR array.
+pub fn CoseSign1.encode_untagged(s: CoseSign1) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = s.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Encode `s` as a CBOR Tag 18 (`COSE_Sign1`) message.
+pub fn CoseSign1.encode_tagged(s: CoseSign1) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = cbor.Value.tagged(TAG_COSE_SIGN1, s.to_cbor_value()?)
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode an untagged `COSE_Sign1` CBOR array.
+pub fn CoseSign1.decode_untagged(data: [u8]) -> CoseSign1 fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseSign1.from_cbor_value(val)?
+}
+
+/// Decode a CBOR Tag 18 `COSE_Sign1` message (rejecting missing or wrong tags).
+pub fn CoseSign1.decode_tagged(data: [u8]) -> CoseSign1 fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    let .Tag { tag, value } = val else { fail CoseError.MissingTag { expected: TAG_COSE_SIGN1 } }
+    if tag != TAG_COSE_SIGN1 {
+        fail CoseError.UnexpectedTag { expected: TAG_COSE_SIGN1, found: tag }
+    }
+    CoseSign1.from_cbor_value(value.view())?
+}
+
+/// Decode either a Tag 18 `COSE_Sign1` or an untagged `COSE_Sign1` array (rejecting any other tag).
+pub fn CoseSign1.decode_auto(data: [u8]) -> CoseSign1 fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    match val {
+        .Tag { tag, value } => {
+            if tag != TAG_COSE_SIGN1 {
+                fail CoseError.UnexpectedTag { expected: TAG_COSE_SIGN1, found: tag }
+            }
+            CoseSign1.from_cbor_value(value.view())?
+        },
+        _ => CoseSign1.from_cbor_value(val)?,
+    }
+}
+
+/// Build the `Sig_structure` TBS bytes for `s` with its embedded payload (or empty `bstr` if `payload == .None`).
+pub fn CoseSign1.tbs_data(s: CoseSign1, external_aad: [u8]) -> Vec<u8> fails { CoseError } {
+    let empty: [u8; 0] = []
+    match s.payload {
+        .Some(p) => sig_structure_data(.CoseSign1, s.protected, .None, external_aad, p.view_of())?,
+        .None => sig_structure_data(.CoseSign1, s.protected, .None, external_aad, empty)?,
+    }
+}
+
+/// Build the `Sig_structure` TBS bytes for `s` using an externally supplied detached payload.
+/// Fails [[CoseError.MissingPayload]] if `s.payload` is already `Some`.
+pub fn CoseSign1.tbs_detached_data(s: CoseSign1, detached_payload: [u8], external_aad: [u8]) -> Vec<u8> fails { CoseError } {
+    if s.payload is .Some(_) {
+        fail CoseError.MissingPayload
+    }
+    sig_structure_data(.CoseSign1, s.protected, .None, external_aad, detached_payload)?
+}
+
+/// Sign a `COSE_Sign1` message using a pluggable `signer` callback over `Sig_structure` TBS bytes.
+pub fn CoseSign1.sign_with(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Option<Vec<u8>>,
+    external_aad: [u8],
+    signer: ([u8]) -> Vec<u8> fails E,
+) -> CoseSign1 fails { CoseError, E } {
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    let msg: CoseSign1 = CoseSign1 { protected: move prot, unprotected, payload, signature: [] }
+    let tbs: Vec<u8> = msg.tbs_data(external_aad)?
+    msg.signature = signer(tbs.view_of())?
+    msg
+}
+
+/// Sign a detached-payload `COSE_Sign1` message (`payload = None`) using a pluggable `signer` callback.
+pub fn CoseSign1.sign_detached_with(
+    move protected: Header,
+    move unprotected: Header,
+    detached_payload: [u8],
+    external_aad: [u8],
+    signer: ([u8]) -> Vec<u8> fails E,
+) -> CoseSign1 fails { CoseError, E } {
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    let msg: CoseSign1 = CoseSign1 { protected: move prot, unprotected, payload: .None, signature: [] }
+    let tbs: Vec<u8> = msg.tbs_detached_data(detached_payload, external_aad)?
+    msg.signature = signer(tbs.view_of())?
+    msg
+}
+
+/// Verify `s` using a pluggable `verifier(signature, tbs_data) -> bool` callback.
+pub fn CoseSign1.verify_with(
+    s: CoseSign1,
+    external_aad: [u8],
+    verifier: ([u8], [u8]) -> bool fails E,
+) fails { CoseError, E } {
+    validate_header_buckets(s.protected, s.unprotected)?
+    let tbs: Vec<u8> = s.tbs_data(external_aad)?
+    if !verifier(s.signature.view_of(), tbs.view_of())? {
+        fail CoseError.SignatureVerificationFailed
+    }
+}
+
+/// Verify detached-payload `s` using a pluggable `verifier(signature, tbs_data) -> bool` callback.
+pub fn CoseSign1.verify_detached_with(
+    s: CoseSign1,
+    detached_payload: [u8],
+    external_aad: [u8],
+    verifier: ([u8], [u8]) -> bool fails E,
+) fails { CoseError, E } {
+    validate_header_buckets(s.protected, s.unprotected)?
+    let tbs: Vec<u8> = s.tbs_detached_data(detached_payload, external_aad)?
+    if !verifier(s.signature.view_of(), tbs.view_of())? {
+        fail CoseError.SignatureVerificationFailed
+    }
+}
+
+/// Sign a `COSE_Sign1` message with built-in RFC 8032 Ed25519 (`EdDSA`).
+///
+/// Automatically sets `protected.alg = .Some(.EdDSA)` when no `alg` is specified.
+pub fn CoseSign1.sign_ed25519(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Option<Vec<u8>>,
+    external_aad: [u8],
+    seed: [u8; 32],
+) -> CoseSign1 fails { CoseError } {
+    if protected.alg is .None && unprotected.alg is .None {
+        protected.alg = .Some(.EdDSA)
+    }
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    check_ed25519_alg(effective_algorithm(prot, unprotected))?
+    let msg: CoseSign1 = CoseSign1 { protected: move prot, unprotected, payload, signature: [] }
+    let tbs: Vec<u8> = msg.tbs_data(external_aad)?
+    let raw_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, tbs.view_of())
+    msg.signature = sig64_to_vec(raw_sig)
+    msg
+}
+
+/// Sign a `COSE_Sign1` message with an `OKP` Ed25519 private [[CoseKey]].
+pub fn CoseSign1.sign_ed25519_with_key(
+    move protected: Header,
+    move unprotected: Header,
+    move payload: Option<Vec<u8>>,
+    external_aad: [u8],
+    key: CoseKey,
+) -> CoseSign1 fails { CoseError } {
+    let seed: [u8; 32] = key.ed25519_private_seed()?
+    CoseSign1.sign_ed25519(move protected, move unprotected, move payload, external_aad, seed)?
+}
+
+/// Sign a detached-payload `COSE_Sign1` message with built-in RFC 8032 Ed25519 (`EdDSA`).
+pub fn CoseSign1.sign_ed25519_detached(
+    move protected: Header,
+    move unprotected: Header,
+    detached_payload: [u8],
+    external_aad: [u8],
+    seed: [u8; 32],
+) -> CoseSign1 fails { CoseError } {
+    if protected.alg is .None && unprotected.alg is .None {
+        protected.alg = .Some(.EdDSA)
+    }
+    let prot: ProtectedHeader = ProtectedHeader.from_header(move protected)
+    validate_header_buckets(prot, unprotected)?
+    check_ed25519_alg(effective_algorithm(prot, unprotected))?
+    let msg: CoseSign1 = CoseSign1 { protected: move prot, unprotected, payload: .None, signature: [] }
+    let tbs: Vec<u8> = msg.tbs_detached_data(detached_payload, external_aad)?
+    let raw_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, tbs.view_of())
+    msg.signature = sig64_to_vec(raw_sig)
+    msg
+}
+
+/// Verify a `COSE_Sign1` message with a 32-byte RFC 8032 Ed25519 public key.
+pub fn CoseSign1.verify_ed25519(s: CoseSign1, external_aad: [u8], public_key: [u8; 32]) fails { CoseError } {
+    validate_header_buckets(s.protected, s.unprotected)?
+    check_ed25519_alg(effective_algorithm(s.protected, s.unprotected))?
+    let tbs: Vec<u8> = s.tbs_data(external_aad)?
+    if std.crypto.ed25519_verify_bytes(public_key, tbs.view_of(), s.signature.view_of()) != .Valid {
+        fail CoseError.SignatureVerificationFailed
+    }
+}
+
+/// Verify a `COSE_Sign1` message using an `OKP` Ed25519 public [[CoseKey]].
+pub fn CoseSign1.verify_ed25519_with_key(s: CoseSign1, external_aad: [u8], key: CoseKey) fails { CoseError } {
+    let pk: [u8; 32] = key.ed25519_public_key()?
+    s.verify_ed25519(external_aad, pk)?
+}
+
+/// Verify a detached-payload `COSE_Sign1` message with a 32-byte Ed25519 public key.
+pub fn CoseSign1.verify_ed25519_detached(
+    s: CoseSign1,
+    detached_payload: [u8],
+    external_aad: [u8],
+    public_key: [u8; 32],
+) fails { CoseError } {
+    validate_header_buckets(s.protected, s.unprotected)?
+    check_ed25519_alg(effective_algorithm(s.protected, s.unprotected))?
+    let tbs: Vec<u8> = s.tbs_detached_data(detached_payload, external_aad)?
+    if std.crypto.ed25519_verify_bytes(public_key, tbs.view_of(), s.signature.view_of()) != .Valid {
+        fail CoseError.SignatureVerificationFailed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoseSign — Multi-Signer Message (RFC 9052 §4.1, Tag 98)
+// ---------------------------------------------------------------------------
+
+/// Multi-signer COSE message (`COSE_Sign`, CBOR Tag 98).
+///
+/// ```cddl
+/// COSE_Sign = [
+///     protected : empty_or_serialized_map,
+///     unprotected : header_map,
+///     payload : bstr / nil,
+///     signatures : [+ COSE_Signature]
+/// ]
+/// ```
+@derive(Eq)
+pub struct CoseSign {
+    /// Protected body headers.
+    pub protected: ProtectedHeader = ProtectedHeader.empty(),
+    /// Unprotected body headers.
+    pub unprotected: Header = Header.new(),
+    /// Embedded payload (`Some`) or detached payload (`None` -> `null`).
+    pub payload: Option<Vec<u8>> = .None,
+    /// One or more signer signatures.
+    pub signatures: Vec<CoseSignature> = [],
+}
+
+/// Construct an empty [[CoseSign]].
+pub fn CoseSign.new() -> CoseSign {
+    CoseSign {}
+}
+
+/// Validate body header buckets and critical headers.
+pub fn CoseSign.validate_headers(s: CoseSign, understood_crit: [Label]) fails { CoseError } {
+    validate_headers(s.protected, s.unprotected, understood_crit)?
+}
+
+/// Decode a [[CoseSign]] from an untagged `cbor.Value` (4-element array).
+pub fn CoseSign.from_cbor_value(v: cbor.Value) -> CoseSign fails { CoseError } {
+    let .Array { items } = v else { fail CoseError.UnexpectedType }
+    if items.len() != 4u64 {
+        fail CoseError.UnexpectedType
+    }
+    let protected: ProtectedHeader = ProtectedHeader.from_cbor_bstr(items[0])?
+    let unprotected: Header = Header.from_cbor_value(items[1])?
+    validate_header_buckets(protected, unprotected)?
+    let payload: Option<Vec<u8>> = match items[2] {
+        .Bytes { v: bs } => .Some(bs.clone()),
+        .Null => .None,
+        _ => fail CoseError.UnexpectedType,
+    }
+    let .Array { items: sig_items } = items[3] else { fail CoseError.UnexpectedType }
+    let signatures: Vec<CoseSignature> = Vec.with_capacity<CoseSignature>(sig_items.len())
+    for i in 0u64..sig_items.len() {
+        signatures.push(CoseSignature.from_cbor_value(sig_items[i])?)
+    }
+    CoseSign { protected, unprotected, payload, signatures }
+}
+
+/// Convert `s` into an untagged 4-element `cbor.Value` array.
+pub fn CoseSign.to_cbor_value(s: CoseSign) -> cbor.Value fails { CoseError } {
+    validate_header_buckets(s.protected, s.unprotected)?
+    let payload_val: cbor.Value = match s.payload {
+        .Some(bs) => cbor.Value.Bytes { v: bs.clone() },
+        .None => cbor.Value.Null,
+    }
+    let sig_vals: Vec<cbor.Value> = Vec.with_capacity<cbor.Value>(s.signatures.len())
+    for i in 0u64..s.signatures.len() {
+        sig_vals.push(s.signatures[i].to_cbor_value()?)
+    }
+    let items: Vec<cbor.Value> = [
+        s.protected.to_cbor_bstr()?,
+        s.unprotected.to_cbor_value()?,
+        move payload_val,
+        cbor.Value.Array { items: move sig_vals },
+    ]
+    cbor.Value.Array { items }
+}
+
+/// Encode `s` as an untagged `COSE_Sign` CBOR array.
+pub fn CoseSign.encode_untagged(s: CoseSign) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = s.to_cbor_value()?
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Encode `s` as a CBOR Tag 98 (`COSE_Sign`) message.
+pub fn CoseSign.encode_tagged(s: CoseSign) -> Vec<u8> fails { CoseError } {
+    let val: cbor.Value = cbor.Value.tagged(TAG_COSE_SIGN, s.to_cbor_value()?)
+    cbor.encode(val) catch { e => fail from_cbor_err(e) }
+}
+
+/// Decode an untagged `COSE_Sign` CBOR array.
+pub fn CoseSign.decode_untagged(data: [u8]) -> CoseSign fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    CoseSign.from_cbor_value(val)?
+}
+
+/// Decode a CBOR Tag 98 `COSE_Sign` message.
+pub fn CoseSign.decode_tagged(data: [u8]) -> CoseSign fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    let .Tag { tag, value } = val else { fail CoseError.MissingTag { expected: TAG_COSE_SIGN } }
+    if tag != TAG_COSE_SIGN {
+        fail CoseError.UnexpectedTag { expected: TAG_COSE_SIGN, found: tag }
+    }
+    CoseSign.from_cbor_value(value.view())?
+}
+
+/// Decode either a Tag 98 `COSE_Sign` or an untagged `COSE_Sign` array.
+pub fn CoseSign.decode_auto(data: [u8]) -> CoseSign fails { CoseError } {
+    let opts: cbor.Options = cbor.Options { reject_duplicate_keys: true }
+    let val: cbor.Value = cbor.decode_with(data, opts) catch { e => fail from_cbor_err(e) }
+    match val {
+        .Tag { tag, value } => {
+            if tag != TAG_COSE_SIGN {
+                fail CoseError.UnexpectedTag { expected: TAG_COSE_SIGN, found: tag }
+            }
+            CoseSign.from_cbor_value(value.view())?
+        },
+        _ => CoseSign.from_cbor_value(val)?,
+    }
+}
+
+/// Build the 5-element `Sig_structure` TBS bytes for `sig` in `s` (`["Signature", body_protected, sign_protected, external_aad, payload]`).
+pub fn CoseSign.tbs_data(s: CoseSign, external_aad: [u8], sig: CoseSignature) -> Vec<u8> fails { CoseError } {
+    let empty: [u8; 0] = []
+    match s.payload {
+        .Some(p) => sig_structure_data(.CoseSignature, s.protected, .Some(sig.protected.clone()), external_aad, p.view_of())?,
+        .None => sig_structure_data(.CoseSignature, s.protected, .Some(sig.protected.clone()), external_aad, empty)?,
+    }
+}
+
+/// Build the 5-element `Sig_structure` TBS bytes for `sig` in `s` with a detached payload.
+pub fn CoseSign.tbs_detached_data(
+    s: CoseSign,
+    detached_payload: [u8],
+    external_aad: [u8],
+    sig: CoseSignature,
+) -> Vec<u8> fails { CoseError } {
+    if s.payload is .Some(_) {
+        fail CoseError.MissingPayload
+    }
+    sig_structure_data(.CoseSignature, s.protected, .Some(sig.protected.clone()), external_aad, detached_payload)?
+}
+
+/// Compute and append a [[CoseSignature]] to `s` using a pluggable `signer` callback.
+pub fn CoseSign.add_signature_with(
+    mut s: CoseSign,
+    move sig_protected: Header,
+    move sig_unprotected: Header,
+    external_aad: [u8],
+    signer: ([u8]) -> Vec<u8> fails E,
+) fails { CoseError, E } {
+    let sp: ProtectedHeader = ProtectedHeader.from_header(move sig_protected)
+    validate_header_buckets(sp, sig_unprotected)?
+    let entry: CoseSignature = CoseSignature { protected: move sp, unprotected: sig_unprotected, signature: [] }
+    let tbs: Vec<u8> = s.tbs_data(external_aad, entry)?
+    entry.signature = signer(tbs.view_of())?
+    s.signatures.push(move entry)
+}
+
+/// Compute and append a detached-payload [[CoseSignature]] to `s` using a pluggable `signer` callback.
+pub fn CoseSign.add_detached_signature_with(
+    mut s: CoseSign,
+    move sig_protected: Header,
+    move sig_unprotected: Header,
+    detached_payload: [u8],
+    external_aad: [u8],
+    signer: ([u8]) -> Vec<u8> fails E,
+) fails { CoseError, E } {
+    let sp: ProtectedHeader = ProtectedHeader.from_header(move sig_protected)
+    validate_header_buckets(sp, sig_unprotected)?
+    let entry: CoseSignature = CoseSignature { protected: move sp, unprotected: sig_unprotected, signature: [] }
+    let tbs: Vec<u8> = s.tbs_detached_data(detached_payload, external_aad, entry)?
+    entry.signature = signer(tbs.view_of())?
+    s.signatures.push(move entry)
+}
+
+/// Verify signature `which` of `s` using a pluggable `verifier(signature, tbs_data) -> bool` callback.
+pub fn CoseSign.verify_signature_with(
+    s: CoseSign,
+    which: u64,
+    external_aad: [u8],
+    verifier: ([u8], [u8]) -> bool fails E,
+) fails { CoseError, E } {
+    if which >= s.signatures.len() {
+        fail CoseError.InvalidSignatureIndex
+    }
+    validate_header_buckets(s.protected, s.unprotected)?
+    let sig: CoseSignature = s.signatures[which].clone()
+    validate_header_buckets(sig.protected, sig.unprotected)?
+    let tbs: Vec<u8> = s.tbs_data(external_aad, sig)?
+    if !verifier(sig.signature.view_of(), tbs.view_of())? {
+        fail CoseError.SignatureVerificationFailed
+    }
+}
+
+/// Verify detached-payload signature `which` of `s` using a pluggable `verifier` callback.
+pub fn CoseSign.verify_detached_signature_with(
+    s: CoseSign,
+    which: u64,
+    detached_payload: [u8],
+    external_aad: [u8],
+    verifier: ([u8], [u8]) -> bool fails E,
+) fails { CoseError, E } {
+    if which >= s.signatures.len() {
+        fail CoseError.InvalidSignatureIndex
+    }
+    validate_header_buckets(s.protected, s.unprotected)?
+    let sig: CoseSignature = s.signatures[which].clone()
+    validate_header_buckets(sig.protected, sig.unprotected)?
+    let tbs: Vec<u8> = s.tbs_detached_data(detached_payload, external_aad, sig)?
+    if !verifier(sig.signature.view_of(), tbs.view_of())? {
+        fail CoseError.SignatureVerificationFailed
+    }
+}
+
+/// Compute and append an RFC 8032 Ed25519 signature to `s`.
+pub fn CoseSign.add_signature_ed25519(
+    mut s: CoseSign,
+    move sig_protected: Header,
+    move sig_unprotected: Header,
+    external_aad: [u8],
+    seed: [u8; 32],
+) fails { CoseError } {
+    if sig_protected.alg is .None && sig_unprotected.alg is .None {
+        sig_protected.alg = .Some(.EdDSA)
+    }
+    let sp: ProtectedHeader = ProtectedHeader.from_header(move sig_protected)
+    validate_header_buckets(sp, sig_unprotected)?
+    check_ed25519_alg(effective_algorithm(sp, sig_unprotected))?
+    let entry: CoseSignature = CoseSignature { protected: move sp, unprotected: sig_unprotected, signature: [] }
+    let tbs: Vec<u8> = s.tbs_data(external_aad, entry)?
+    let raw_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, tbs.view_of())
+    entry.signature = sig64_to_vec(raw_sig)
+    s.signatures.push(move entry)
+}
+
+/// Verify signature `which` of `s` with a 32-byte RFC 8032 Ed25519 public key.
+pub fn CoseSign.verify_signature_ed25519(
+    s: CoseSign,
+    which: u64,
+    external_aad: [u8],
+    public_key: [u8; 32],
+) fails { CoseError } {
+    if which >= s.signatures.len() {
+        fail CoseError.InvalidSignatureIndex
+    }
+    validate_header_buckets(s.protected, s.unprotected)?
+    let sig: CoseSignature = s.signatures[which].clone()
+    validate_header_buckets(sig.protected, sig.unprotected)?
+    check_ed25519_alg(effective_algorithm(sig.protected, sig.unprotected))?
+    let tbs: Vec<u8> = s.tbs_data(external_aad, sig)?
+    if std.crypto.ed25519_verify_bytes(public_key, tbs.view_of(), sig.signature.view_of()) != .Valid {
+        fail CoseError.SignatureVerificationFailed
+    }
+}

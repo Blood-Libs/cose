@@ -1,0 +1,307 @@
+/// Tests for IANA COSE registries, CBOR tags, Labels, ContentType, Header,
+/// ProtectedHeader verbatim preservation, cross-bucket duplicate detection, and `crit` validation.
+namespace cose
+
+priv fn hex_to_vec(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(s)?
+}
+
+priv fn vec_to_hex(bs: [u8]) -> str {
+    std.enc.hex_str(bs)
+}
+
+test "IANA Algorithm round-trip and private-use classification" {
+    let pairs: [(Algorithm, i64); 17] = [
+        (.EdDSA, -8i64),
+        (.Ed25519, -19i64),
+        (.ES256, -7i64),
+        (.ES384, -35i64),
+        (.ES512, -36i64),
+        (.PS256, -37i64),
+        (.RS256, -257i64),
+        (.HMAC_256_64, 4i64),
+        (.HMAC_256_256, 5i64),
+        (.HMAC_384_384, 6i64),
+        (.HMAC_512_512, 7i64),
+        (.A128GCM, 1i64),
+        (.A192GCM, 2i64),
+        (.A256GCM, 3i64),
+        (.ChaCha20Poly1305, 24i64),
+        (.Direct, -6i64),
+        (.Custom(-70000i64), -70000i64),
+    ]
+    for p in pairs {
+        let alg: Algorithm = p.0
+        let id: i64 = p.1
+        assert alg.to_i64() == id
+        assert Algorithm.from_i64(id) == alg
+    }
+    assert Algorithm.EdDSA.is_registered()
+    assert !Algorithm.Custom(-70000i64).is_registered()
+    assert Algorithm.is_private_use(-65537i64)
+    assert !Algorithm.is_private_use(-65536i64)
+    assert !Algorithm.is_private_use(-7i64)
+}
+
+test "IANA HeaderParameter, KeyType, EllipticCurve, KeyOperation, and CborTag round-trips" {
+    let hps: [(HeaderParameter, i64); 11] = [
+        (.Alg, 1i64),
+        (.Crit, 2i64),
+        (.ContentType, 3i64),
+        (.Kid, 4i64),
+        (.Iv, 5i64),
+        (.PartialIv, 6i64),
+        (.CounterSignature, 7i64),
+        (.X5Bag, 32i64),
+        (.X5Chain, 33i64),
+        (.X5T, 34i64),
+        (.X5U, 35i64),
+    ]
+    for p in hps {
+        assert p.0.to_i64() == p.1
+        assert HeaderParameter.from_i64(p.1) == .Some(p.0)
+    }
+    assert HeaderParameter.from_i64(0i64) == .None
+
+    assert KeyType.OKP.to_i64() == 1i64
+    assert KeyType.EC2.to_i64() == 2i64
+    assert KeyType.RSA.to_i64() == 3i64
+    assert KeyType.Symmetric.to_i64() == 4i64
+    assert KeyType.from_i64(1i64) == .Some(.OKP)
+    assert KeyType.from_i64(2i64) == .Some(.EC2)
+    assert KeyType.from_i64(3i64) == .Some(.RSA)
+    assert KeyType.from_i64(4i64) == .Some(.Symmetric)
+    assert KeyType.from_i64(99i64) == .None
+
+    let curves: [(EllipticCurve, i64, u64); 7] = [
+        (.P256, 1i64, 32u64),
+        (.P384, 2i64, 48u64),
+        (.P521, 3i64, 66u64),
+        (.X25519, 4i64, 32u64),
+        (.X448, 5i64, 56u64),
+        (.Ed25519, 6i64, 32u64),
+        (.Ed448, 7i64, 57u64),
+    ]
+    for c in curves {
+        assert c.0.to_i64() == c.1
+        assert EllipticCurve.from_i64(c.1) == .Some(c.0)
+        assert c.0.coord_len() == c.2
+    }
+
+    let ops: [(KeyOperation, i64); 10] = [
+        (.Sign, 1i64),
+        (.Verify, 2i64),
+        (.Encrypt, 3i64),
+        (.Decrypt, 4i64),
+        (.WrapKey, 5i64),
+        (.UnwrapKey, 6i64),
+        (.DeriveKey, 7i64),
+        (.DeriveBits, 8i64),
+        (.MacCreate, 9i64),
+        (.MacVerify, 10i64),
+    ]
+    for op in ops {
+        assert op.0.to_i64() == op.1
+        assert KeyOperation.from_i64(op.1) == .Some(op.0)
+    }
+
+    assert CborTag.CoseEncrypt0.to_u64() == 16u64
+    assert CborTag.CoseMac0.to_u64() == 17u64
+    assert CborTag.CoseSign1.to_u64() == 18u64
+    assert CborTag.CoseEncrypt.to_u64() == 96u64
+    assert CborTag.CoseMac.to_u64() == 97u64
+    assert CborTag.CoseSign.to_u64() == 98u64
+    assert CborTag.from_u64(18u64) == .Some(.CoseSign1)
+    assert CborTag.from_u64(98u64) == .Some(.CoseSign)
+    assert CborTag.from_u64(17u64) == .Some(.CoseMac0)
+    assert CborTag.from_u64(97u64) == .Some(.CoseMac)
+    assert CborTag.from_u64(16u64) == .Some(.CoseEncrypt0)
+    assert CborTag.from_u64(96u64) == .Some(.CoseEncrypt)
+    assert CborTag.from_u64(42u64) == .None
+}
+
+test "Label deterministic vs length-first CBOR ordering" {
+    // 1234 encodes as 19 04 d2 (3 bytes), "a" encodes as 61 61 (2 bytes)
+    let int_1234: Label = .Int(1234i64)
+    let txt_a: Label = .Text("a")
+    // RFC 8949 §4.2.1 bytewise lexicographic: 0x19 < 0x61 => 1234 < "a"
+    assert Label.cmp_deterministic(int_1234, txt_a) == .Less
+    // RFC 7049 §3.9 length-first: len("a")=2 < len(1234)=3 => "a" < 1234
+    assert Label.cmp_length_first(txt_a, int_1234) == .Less
+    // Positive before negative: 0x01 < 0x20 (-1) < 0x26 (-7)
+    assert Label.cmp_deterministic(.Int(1i64), .Int(-1i64)) == .Less
+    assert Label.cmp_deterministic(.Int(-1i64), .Int(-7i64)) == .Less
+}
+
+test "Header CBOR vectors matching google/coset" {
+    // Case 1: alg=A128GCM, kid=[1,2,3], partial_iv=[1,2,3]
+    let h1: Header = Header.new()
+        .with_alg(.A128GCM)
+        .with_key_id([1u8, 2u8, 3u8])
+        .with_partial_iv([1u8, 2u8, 3u8])
+    let enc1: Vec<u8> = h1.encode_cbor()?
+    assert vec_to_hex(enc1.view_of()) == "a3010104430102030643010203"
+    let dec1: Header = Header.decode_cbor(enc1.view_of())?
+    assert dec1 == h1
+
+    // Case 2: alg=Custom(i64::MIN)
+    let h2: Header = Header.new().with_alg(.Custom(std.i64.MIN))
+    let enc2: Vec<u8> = h2.encode_cbor()?
+    assert vec_to_hex(enc2.view_of()) == "a1013b7fffffffffffffff"
+    let dec2: Header = Header.decode_cbor(enc2.view_of())?
+    assert dec2 == h2
+
+    // Case 3: full header with crit, content_type int, kid, iv, rest int params
+    let h3: Header = Header.new()
+        .with_alg(.A128GCM)
+        .with_crit_param(.Alg)
+        .with_content_type(.Int(16u64))
+        .with_key_id([1u8, 2u8, 3u8])
+        .with_iv([1u8, 2u8, 3u8])
+        .with_int_param(0x66i64, cbor.Value.Unsigned { v: 0x67u64 })
+        .with_int_param(0x46i64, cbor.Value.Unsigned { v: 0x47u64 })
+    let enc3: Vec<u8> = h3.encode_cbor()?
+    assert vec_to_hex(enc3.view_of()) == "a701010281010310044301020305430102031846184718661867"
+    let dec3: Header = Header.decode_cbor(enc3.view_of())?
+    assert dec3.alg == .Some(.A128GCM)
+    assert dec3.content_type == .Some(.Int(16u64))
+    assert dec3.rest.len() == 2u64
+
+    // Case 4: text alg, text crit, text content_type, single counter_signature (label 7), text rest
+    let cs1: CoseSignature = CoseSignature { signature: [1u8, 2u8, 3u8] }
+    let h4: Header = Header.new()
+        .with_alg_text("abc")
+        .with_crit(.Text("d"))
+        .with_content_type(.Text("a/b"))
+        .with_key_id([1u8, 2u8, 3u8])
+        .with_iv([1u8, 2u8, 3u8])
+        .with_counter_signatures([cs1])?
+        .with_int_param(0x46i64, cbor.Value.Unsigned { v: 0x47u64 })
+        .with_text_param("a", cbor.Value.Unsigned { v: 0x47u64 })
+    let enc4: Vec<u8> = h4.encode_cbor()?
+    assert vec_to_hex(enc4.view_of()) == "a80163616263028161640363612f6204430102030543010203078340a0430102031846184761611847"
+    let dec4: Header = Header.decode_cbor(enc4.view_of())?
+    let dec_cs: Vec<CoseSignature> = dec4.counter_signatures()?
+    assert dec_cs.len() == 1u64
+    assert std.bytes.eq(dec_cs[0].signature.view_of(), [1u8, 2u8, 3u8])
+
+    // Case 5: multiple counter signatures (label 7 => array of 2 COSE_Signature)
+    let cs_a: CoseSignature = CoseSignature { signature: [1u8, 2u8, 3u8] }
+    let cs_b: CoseSignature = CoseSignature { signature: [3u8, 4u8, 5u8] }
+    let h5: Header = Header.new().with_counter_signatures([cs_a, cs_b])?
+    let enc5: Vec<u8> = h5.encode_cbor()?
+    assert vec_to_hex(enc5.view_of()) == "a107828340a0430102038340a043030405"
+    let dec5: Header = Header.decode_cbor(enc5.view_of())?
+    assert dec5.counter_signatures()?.len() == 2u64
+
+    // Case 6: x5chain single cert (bstr) and multi cert (array of 2 bstrs)
+    let chain1: X5Chain = X5Chain.new([[1u8, 2u8, 3u8]])?
+    let hx1: Header = Header.new().with_x5chain(chain1)?
+    let enc_x1: Vec<u8> = hx1.encode_cbor()?
+    assert vec_to_hex(enc_x1.view_of()) == "a1182143010203"
+    let dec_x1: Header = Header.decode_cbor(enc_x1.view_of())?
+    assert dec_x1.x5chain()? == .Some(X5Chain { certs: [[1u8, 2u8, 3u8]] })
+
+    let chain2: X5Chain = X5Chain.new([[1u8, 2u8, 3u8], [4u8, 5u8, 6u8]])?
+    let hx2: Header = Header.new().with_x5chain(chain2)?
+    let enc_x2: Vec<u8> = hx2.encode_cbor()?
+    assert vec_to_hex(enc_x2.view_of()) == "a11821824301020343040506"
+    let dec_x2: Header = Header.decode_cbor(enc_x2.view_of())?
+    assert dec_x2.x5chain()? == .Some(X5Chain { certs: [[1u8, 2u8, 3u8], [4u8, 5u8, 6u8]] })
+}
+
+test "Header malformed inputs rejected" {
+    let bad_cases: [str; 15] = [
+        "a1010101",         // extraneous trailing byte
+        "a10100",           // reserved alg 0
+        "a1014101",         // alg as bstr
+        "a1024101",         // crit as bstr
+        "a10280",           // empty crit array
+        "a1036420612f62",   // content_type leading space " a/b"
+        "a10364612f6220",   // content_type trailing space "a/b "
+        "a103626162",       // content_type missing slash "ab"
+        "a10360",           // empty content_type ""
+        "a10440",           // empty kid
+        "a10540",           // empty iv
+        "a10640",           // empty partial_iv
+        "a2054101064101",   // both iv and partial_iv
+        "a201010101",       // duplicate map key
+        "a10780",           // empty counter_sig array
+    ]
+    for hex in bad_cases {
+        let raw: Vec<u8> = hex_to_vec(hex)?
+        let res: Result<Header, CoseError> = try Header.decode_cbor(raw.view_of())
+        assert res.is_err()
+    }
+}
+
+test "ProtectedHeader preserves non-canonical wire bytes verbatim" {
+    // Non-canonical empty map 0xa0 instead of empty bstr
+    let p_a0: ProtectedHeader = ProtectedHeader.from_bytes(hex_to_vec("a0")?.view_of())?
+    assert p_a0.is_empty()
+    assert vec_to_hex(p_a0.raw_bytes()?.view_of()) == "a0"
+
+    // Non-minimal 0-map encoding 0xb8 0x00
+    let p_b800: ProtectedHeader = ProtectedHeader.from_bytes(hex_to_vec("b800")?.view_of())?
+    assert p_b800.is_empty()
+    assert vec_to_hex(p_b800.raw_bytes()?.view_of()) == "b800"
+
+    // Unsorted map keys: kid (4) before alg (1)
+    let unsorted_hex: str = "a2044231310126"
+    let p_unsorted: ProtectedHeader = ProtectedHeader.from_bytes(hex_to_vec(unsorted_hex)?.view_of())?
+    assert p_unsorted.header.alg == .Some(.ES256)
+    assert std.bytes.eq(p_unsorted.header.key_id.view_of(), [0x31u8, 0x31u8])
+    // Verbatim bytes preserved!
+    assert vec_to_hex(p_unsorted.raw_bytes()?.view_of()) == unsorted_hex
+    // After clearing original_data, canonical deterministic order is emitted (01 before 04)
+    p_unsorted.clear_original_data()
+    assert vec_to_hex(p_unsorted.raw_bytes()?.view_of()) == "a2012604423131"
+}
+
+test "Cross-bucket duplicate header and critical header validation" {
+    // Duplicate label across protected and unprotected (alg in both)
+    let prot: ProtectedHeader = ProtectedHeader.from_header(Header.new().with_alg(.EdDSA))
+    let unprot_dup: Header = Header.new().with_alg(.EdDSA)
+    let dup_err: Option<CoseError> = .None
+    validate_header_buckets(prot, unprot_dup) catch { e => dup_err = .Some(e) }
+    assert dup_err == .Some(.DuplicateHeaderParameter)
+
+    // crit in unprotected bucket must be rejected
+    let unprot_crit: Header = Header.new().with_crit_param(.Alg)
+    let crit_unprot_err: Option<CoseError> = .None
+    validate_header_buckets(ProtectedHeader.empty(), unprot_crit) catch { e => crit_unprot_err = .Some(e) }
+    assert crit_unprot_err == .Some(.InvalidHeader)
+
+    // iv in protected + partial_iv in unprotected must be rejected
+    let prot_iv: ProtectedHeader = ProtectedHeader.from_header(Header.new().with_iv([1u8, 2u8]))
+    let unprot_piv: Header = Header.new().with_partial_iv([3u8])
+    let iv_err: Option<CoseError> = .None
+    validate_header_buckets(prot_iv, unprot_piv) catch { e => iv_err = .Some(e) }
+    assert iv_err == .Some(.InvalidHeader)
+
+    // crit validation: present & understood passes
+    let prot_crit: ProtectedHeader = ProtectedHeader.from_header(
+        Header.new()
+            .with_alg(.EdDSA)
+            .with_crit_param(.Alg)
+            .with_crit(.Text("x-custom"))
+            .with_text_param("x-custom", cbor.Value.Bool { v: true }),
+    )
+    let understood: [Label; 2] = [.Int(1i64), .Text("x-custom")]
+    validate_critical_headers(prot_crit, understood)?
+
+    // Missing from caller's understood set fails
+    let partial_understood: [Label; 1] = [.Int(1i64)]
+    let unk_err: Option<CoseError> = .None
+    validate_critical_headers(prot_crit, partial_understood) catch { e => unk_err = .Some(e) }
+    assert unk_err == .Some(.UnsupportedCriticalHeader)
+
+    // Listed in crit but absent from protected header fails even if in understood set
+    let prot_missing: ProtectedHeader = ProtectedHeader.from_header(
+        Header.new().with_crit(.Text("missing-lbl")),
+    )
+    let miss_understood: [Label; 1] = [.Text("missing-lbl")]
+    let miss_err: Option<CoseError> = .None
+    validate_critical_headers(prot_missing, miss_understood) catch { e => miss_err = .Some(e) }
+    assert miss_err == .Some(.UnsupportedCriticalHeader)
+}
