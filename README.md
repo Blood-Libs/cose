@@ -1,7 +1,7 @@
 # cose
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cose@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + BIR VM + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cose@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood `v0.0.26` implementation of **RFC 9052 / RFC 9053 COSE (CBOR Object Signing and Encryption)**, **RFC 9679 COSE Key Thumbprints**, **RFC 9360 `x5chain`**, and **W3C WebAuthn / FIDO2 `AuthenticatorData`**, inspired by [`google/coset`](https://github.com/google/coset).
@@ -144,6 +144,27 @@ if auth.attested_credential_data is .Some(acd) {
 - Built-in AEAD supports `A128GCM`, `A256GCM`, and `ChaCha20Poly1305`; `A192GCM` and AES-CCM variants are supported via `encrypt_with` / `decrypt_with` callbacks.
 - `CoseKey` uses integer IANA `kty` and `key_ops` (string-typed `kty`/`key_ops` are not modeled).
 - CWT (`ClaimsSet` typed struct, RFC 8392) and COSE KDF `COSE_KDF_Context` helpers are planned for a future release.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `coset` 0.4.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`3475194815440493968`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 75-cose Benchmark Workload (RFC 9052 / RFC 9053 COSE Decode, Sig/MAC TBS Structure & Canonical Re-encode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.469 ms/call | 0.689 ms/call | **Blood 1.47× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1984 KiB | 2256 KiB | -12% |
+| **Native ELF binary** (stripped release) | 306.5 KiB | 444.4 KiB | -31% |
+| **Release build time** (cold) | 7.0s | 9.7s | 1.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.971 ms/call | 0.944 ms/call | Rust 1.03× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 176.7 KiB / **52.6 KiB** | 168.7 KiB / 60.4 KiB | -13% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 79.6 KiB / **33.9 KiB** | 124.7 KiB / 53.1 KiB | -36% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0` (2.65s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.47× faster natively** (`0.469 ms` vs `0.689 ms`) and Rust leads **1.03×** in WASM32 (-36% `Oz` gz), with `0 unsafe`, `caps: []`, -31% native ELF, and -12% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
