@@ -1,0 +1,29 @@
+# cose (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 9052 / 9053 COSE (COSE_Sign1, COSE_Sign, COSE_Mac0, COSE_Key) and WebAuthn attestation over CBOR
+
+- Version: v0.1.0
+- Package name: cose
+- Install: `blood pkg add github:Blood-Libs/cose@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/cose
+- Docs: https://blood-libs.github.io/cose/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.469 ms vs Rust 0.689 ms (1.47x Rust/Blood)
+- WASM32: Blood 0.971 ms vs Rust 0.944 ms
+- Native ELF: Blood 306.5 KiB vs Rust 444.4 KiB (-31%)
+- Peak RSS: Blood 1984 KiB vs Rust 2256 KiB (-12%)
+
+## Modules (8 source files, 5740 LOC, 15 pub fn)
+- `encrypt.blood` (649 LOC, 3 pub fn, 4 pub types)
+- `error.blood` (100 LOC, 0 pub fn, 1 pub types)
+- `header.blood` (679 LOC, 6 pub fn, 4 pub types)
+- `iana.blood` (853 LOC, 1 pub fn, 49 pub types)
+- `key.blood` (694 LOC, 0 pub fn, 3 pub types)
+- `mac.blood` (542 LOC, 3 pub fn, 3 pub types)
+- `sign.blood` (676 LOC, 1 pub fn, 4 pub types)
+- `webauthn.blood` (264 LOC, 1 pub fn, 11 pub types)
